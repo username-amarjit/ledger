@@ -29,12 +29,12 @@ async function setup() {
     USERS: JSON.stringify({ amar: { name: "Amar", hash: await makeHash("amar passphrase 1") }, priya: { name: "Priya", hash: await makeHash("priya passphrase 1") } }),
     SESSIONS: createMemoryKV(),
   };
-  const net = { down: false, dropNextPutResponse: false };
+  const net = { down: false, dropNextOpResponse: false };
   const fetchImpl = async (url, init) => {
     if (net.down) throw new TypeError("Failed to fetch");
     const res = await worker.fetch(new Request(url, { ...init, headers: { ...init.headers, Origin: "https://app.test" } }), env);
-    if (init.method === "PUT" && net.dropNextPutResponse) {
-      net.dropNextPutResponse = false;
+    if (String(url).endsWith("/api/op") && net.dropNextOpResponse) {
+      net.dropNextOpResponse = false;
       throw new TypeError("Failed to fetch"); // committed on GitHub, but the browser never hears back
     }
     return res;
@@ -203,7 +203,7 @@ test("lost response after a successful commit is detected as saved; retry is ide
   const s = await seeded();
   t.after(s.restore);
   const c = { id: M.newId("cus"), name: "Lost Response Ltd." };
-  s.net.dropNextPutResponse = true;
+  s.net.dropNextOpResponse = true;
   const r = await s.A.saveCustomer(c, null);
   assert.equal(r.record.name, "Lost Response Ltd.");
   assert.equal(s.gh.commits.filter((x) => x.message.startsWith("Add customer Lost")).length, 1);

@@ -274,3 +274,15 @@ textarea{resize:vertical;min-height:56px;line-height:1.4;}
   .icon-btn{padding:8px 11px;font-size:12px;}
   .btn{padding:10px 14px;}
 }
+
+/* People, sharing, account */
+input[type=password]{border:1px solid var(--line-strong);background:#fff;border-radius:4px;padding:8px 10px;font-size:13.5px;color:var(--ink);width:100%;}
+input:disabled,textarea:disabled,select:disabled{background:var(--shell);color:var(--ink-soft);}
+input[readonly]{background:var(--shell);}
+.muted{color:var(--ink-faint);font-weight:400;font-size:12px;}
+.badge.danger{background:#F5E4DF;color:var(--stamp-dark);}
+.share-list{display:flex;flex-direction:column;gap:8px;margin:12px 0 4px;max-height:280px;overflow-y:auto;}
+.share-list .checkbox-row{font-size:13.5px;font-weight:500;color:var(--ink);}
+.link-box{display:flex;gap:8px;margin:12px 0;}
+.link-box input{flex:1;min-width:0;font-size:12.5px;}
+@media(max-width:620px){.tab{padding:9px 8px;font-size:12.5px;}}

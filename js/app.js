@@ -33,6 +33,7 @@ const ui = {
   busy: new Set(),
   history: null, // {filter, summary} of the invoices currently shown
   reportOpen: false,
+  users: [], // admin only: everyone who can sign in (for names, sharing, filters)
 };
 let itemKey = 0;
 
@@ -91,6 +92,57 @@ const fmtWhen = (iso) => {
   return isNaN(d) ? "" : `${M.formatDate(M.toISODate(d), store.settings().dateFormat)} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 };
 const money = (v, currency) => M.formatMoney(v, currency ?? "₹", store.settings().locale);
+
+// ---------------------------------------------------------------- people + sharing labels
+
+const personName = (id) => (id === (store.user || {}).id ? "you" : (ui.users.find((u) => u.id === id) || {}).name || id);
+// "by Priya · shared with Ravi" (admin) or "shared with you" (users).
+function ownershipHtml(rec) {
+  const parts = [];
+  if (store.isAdmin()) {
+    const owner = store.ownerOf(rec);
+    if (owner && owner !== store.user.id) parts.push(`by ${esc(personName(owner))}`);
+    if (rec.sharedWith && rec.sharedWith.length) parts.push(`shared with ${esc(rec.sharedWith.map(personName).join(", "))}`);
+  } else if (!store.canEdit(rec)) {
+    parts.push("shared with you");
+  }
+  return parts.length ? ` <span class="badge">${parts.join(" · ")}</span>` : "";
+}
+
+// Admin: choose who may use a record (they can't change it).
+async function shareDialog(kind, rec, label) {
+  const owner = store.ownerOf(rec);
+  const people = ui.users.filter((u) => u.role !== "admin" && u.id !== owner && u.status !== "disabled");
+  if (!people.length) {
+    await dialog({ title: "No one to share with", bodyHtml: "<p>Invite people in <b>Settings → People</b> first. Admins already see everything.</p>", actions: [{ label: "OK", kind: "primary", value: true }] });
+    return;
+  }
+  const current = new Set(rec.sharedWith || []);
+  const v = await dialog({
+    title: `Share ${label}`,
+    bodyHtml: `<p>These people can <b>use</b> it (bill with it, view it, send it) but not change it. Admins already see everything.</p>
+      <div class="share-list">${people.map((u) => `<label class="checkbox-row"><input type="checkbox" class="share-user" value="${esc(u.id)}"${current.has(u.id) ? " checked" : ""}> ${esc(u.name)} <span class="muted">${esc(u.id)}</span></label>`).join("")}</div>`,
+    actions: [{ label: "Cancel", value: null }, { label: "Save sharing", kind: "primary", value: "save" }],
+  });
+  if (v !== "save") return;
+  const chosen = [...$("dialogBody").querySelectorAll(".share-user:checked")].map((x) => x.value);
+  const keep = [...current].filter((id) => !people.some((u) => u.id === id)); // e.g. people who are disabled now
+  try {
+    await store.share(kind, rec.id, [...chosen, ...keep]);
+    toast("Sharing saved");
+  } catch (e) {
+    toast(describeError(e));
+  }
+}
+
+async function loadPeople() {
+  if (!store.isAdmin()) return;
+  try {
+    ui.users = await store.listUsers();
+  } catch (e) {
+    toast(`Couldn't load the list of people: ${e.message}`);
+  }
+}
 
 // ---------------------------------------------------------------- dialog
 
@@ -242,7 +294,8 @@ $("authForm").addEventListener("submit", async (e) => {
     $("auth-password").value = "";
     $("authOverlay").classList.add("hidden");
     if (ui.appEntered) {
-      $("accountName").textContent = store.user.name;
+      if (ui.signedInAs && store.user.id !== ui.signedInAs) return window.location.reload(); // someone else: start clean
+      $("accountName").textContent = accountLabel();
       setPill("synced");
       toast("Signed in — you can save again.");
       checkForChanges(true);
@@ -271,6 +324,8 @@ async function boot() {
       <p class="section-hint">The address of the Ledger API (Cloudflare Worker) is missing. Set the <code>LEDGER_API_URL</code> repository variable and re-run the GitHub Pages workflow — see the README.</p>`);
     return;
   }
+  const invite = inviteTokenFromUrl();
+  if (invite) return showInvite(invite);
   if (!store.hasSession()) {
     showState(`<div class="section-title">Ledger</div><p class="section-hint">Sign in to continue.</p>`);
     showLogin();
@@ -283,6 +338,70 @@ async function boot() {
     return showConnectionError(e);
   }
   await loadData();
+}
+
+// ---------------------------------------------------------------- invite links
+// SECURITY: the link's secret is after "#", so it never reaches any server log
+// or Referer header; it's removed from the address bar once read.
+
+function inviteTokenFromUrl() {
+  const m = /^#invite=([A-Za-z0-9_-]{43})$/.exec(window.location.hash || "");
+  return m ? m[1] : null;
+}
+function clearInviteFromUrl() {
+  history.replaceState(null, "", window.location.pathname + window.location.search);
+}
+// An invite link opened in a tab that already has Ledger loaded.
+window.addEventListener("hashchange", () => {
+  if (inviteTokenFromUrl()) window.location.reload();
+});
+
+async function showInvite(token) {
+  $("authOverlay").classList.add("hidden");
+  showState(`<div class="section-title"><span class="spinner"></span>Checking your link…</div>`);
+  let info;
+  try {
+    info = await store.inspectInvite(token);
+  } catch (e) {
+    clearInviteFromUrl();
+    showState(`<div class="section-title">This link can't be used</div>
+      <p class="section-hint">${esc(e.message)}</p>
+      <div class="btn-row"><button class="btn btn-primary" id="toLoginBtn" type="button">Go to sign in</button></div>`);
+    $("toLoginBtn").addEventListener("click", () => boot());
+    return;
+  }
+  const u = info.user;
+  showState(`<form id="inviteForm" novalidate>
+    <div class="section-title">${info.resetting ? "Choose a new password" : `Welcome to Ledger, ${esc(u.name)}`}</div>
+    <p class="section-hint">${info.resetting ? "Your old password keeps working until you set a new one here." : "Choose a password to finish setting up your account."} At least 12 characters; a few random words (e.g. “mango-river-lamp-quiet”) work well.</p>
+    <div class="field-grid">
+      <div class="field full"><label for="inv-user">Your username</label><input type="text" id="inv-user" value="${esc(u.id)}" autocomplete="username" readonly></div>
+      <div class="field"><label for="inv-pw">Password</label><input type="password" id="inv-pw" autocomplete="new-password"></div>
+      <div class="field"><label for="inv-pw2">Repeat password</label><input type="password" id="inv-pw2" autocomplete="new-password"></div>
+    </div>
+    <label class="checkbox-row" for="inv-remember"><input type="checkbox" id="inv-remember"> Keep me signed in on this device (30 days)</label>
+    <div class="btn-row"><button class="btn btn-primary" id="inviteAcceptBtn" type="submit">${info.resetting ? "Save password and sign in" : "Set password and sign in"}</button></div>
+    <div class="inline-msg" id="inviteMsg" role="alert"></div>
+  </form>`);
+  $("inv-pw").focus();
+  $("inviteForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msg = $("inviteMsg");
+    const pw = $("inv-pw").value;
+    msg.className = "inline-msg err";
+    if (pw.length < 12) return (msg.textContent = "Use at least 12 characters.");
+    if (pw !== $("inv-pw2").value) return (msg.textContent = "The two passwords don't match.");
+    const btn = $("inviteAcceptBtn");
+    setBusy(btn, true, "Setting up…");
+    try {
+      await store.acceptInvite(token, pw, $("inv-remember").checked);
+      clearInviteFromUrl();
+      await loadData();
+    } catch (err) {
+      msg.textContent = err.message || "That didn't work. Ask the admin for a new link.";
+      setBusy(btn, false);
+    }
+  });
 }
 
 function showConnectionError(e) {
@@ -314,6 +433,13 @@ async function loadData() {
 }
 
 function showSetup() {
+  if (!store.isAdmin()) {
+    showState(`<div class="section-title">Ledger isn't set up yet</div>
+      <p class="section-hint">The data repository is empty. Ask the admin to sign in and set it up, then try again.</p>
+      <div class="btn-row"><button class="btn btn-primary" id="retryBtn" type="button">Try again</button></div>`);
+    $("retryBtn").addEventListener("click", () => loadData());
+    return;
+  }
   showState(`<div class="section-title">Set up your data repository</div>
     <p class="section-hint">The GitHub data repository has no Ledger files yet. Ledger will create <code>data/settings.json</code> (and optionally the PREMNATH starter template) with a commit for each.</p>
     <p class="section-hint">Moving from the old app? Don't do this — import your old data with the migration tool instead (see the README).</p>
@@ -334,17 +460,25 @@ function showSetup() {
   });
 }
 
-function enterApp() {
+const accountLabel = () => (store.user ? `${store.user.name}${store.isAdmin() ? " · Admin" : ""}` : "");
+
+async function enterApp() {
   ui.appEntered = true;
+  ui.signedInAs = store.user ? store.user.id : null;
   $("stateScreen").classList.add("hidden");
   $("appRoot").classList.remove("hidden");
-  $("accountName").textContent = store.user ? store.user.name : "";
+  $("accountName").textContent = accountLabel();
+  $("historyOwner").classList.toggle("hidden", !store.isAdmin());
   populateStarterSelect();
   clearTemplateForm();
   clearCustomerForm();
   refreshAll();
   offerDrafts();
   setPill("synced");
+  if (store.isAdmin()) {
+    await loadPeople();
+    refreshAll();
+  }
 }
 
 $("logoutBtn").addEventListener("click", async () => {
@@ -365,6 +499,7 @@ function switchView(view) {
   if (view === "customers") renderCustomerList();
   if (view === "history") renderHistory();
   if (view === "invoice") refreshSelectionUI();
+  if (view === "settings") renderSettings();
 }
 document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => switchView(t.dataset.view)));
 
@@ -443,6 +578,8 @@ function describeError(e) {
     case "GITHUB_NOT_FOUND":
     case "DATA_REPO_PUBLIC":
     case "CONFIG_ERROR":
+    case "FORBIDDEN":
+    case "TEMPLATE_MISSING":
       return `${e.message} Nothing was saved.`;
     case "UNCERTAIN":
     case "FY_CHANGE":
@@ -480,7 +617,7 @@ async function resolveConflict(e, entityLabel, fields, mine) {
     });
     return v;
   }
-  const who = cur.updatedBy || "someone else";
+  const who = cur.updatedBy ? personName(cur.updatedBy) : "someone else";
   return dialog({
     title: "Conflict detected",
     wide: true,
@@ -533,8 +670,18 @@ function clearTemplateForm() {
   $("templateFormTitle").textContent = "Add a business template";
   $("cancelTemplateEdit").classList.add("hidden");
   $("customFieldEditor").classList.add("hidden");
+  setTemplateReadOnly(false);
   renderCustomFieldList();
   renderDesignPreview();
+}
+
+// Shared templates (use only) open read-only.
+function setTemplateReadOnly(ro) {
+  ui.templateReadOnly = ro;
+  $("templateReadOnly").classList.toggle("hidden", !ro);
+  for (const id of [...TEMPLATE_INPUTS, "t-starter"]) $(id).disabled = ro;
+  for (const id of ["applyStarterBtn", "addCustomFieldBtn", "saveTemplateBtn"]) $(id).classList.toggle("hidden", ro);
+  if (ro) $("customFieldEditor").classList.add("hidden");
 }
 
 function fillTemplateForm(t, { fromDraft = false } = {}) {
@@ -555,9 +702,12 @@ function fillTemplateForm(t, { fromDraft = false } = {}) {
   ui.templateDirty = fromDraft;
   if (!fromDraft) ui.editingTemplate = t.version ? { id: t.id, baseVersion: t.version } : null;
   if (!ui.editingTemplate) ui.newTemplateId = t.id || M.newId("tpl");
-  $("templateFormTitle").textContent = ui.editingTemplate ? `Edit template — ${t.label}` : "Add a business template";
+  const ro = !!t.version && !fromDraft && !store.canEdit(t);
+  $("templateFormTitle").textContent = ui.editingTemplate ? `${ro ? "View" : "Edit"} template — ${t.label}` : "Add a business template";
+  $("cancelTemplateEdit").textContent = ro ? "Close" : "Cancel edit";
   $("cancelTemplateEdit").classList.toggle("hidden", !ui.editingTemplate && !fromDraft);
   setStatus($("templateSaveStatus"), "");
+  setTemplateReadOnly(ro);
   renderCustomFieldList();
   renderDesignPreview();
 }
@@ -626,7 +776,7 @@ function renderCustomFieldList() {
   list.innerHTML = ui.formCustomFields
     .map((f) => `<div class="list-row"><div><div class="list-title">${esc(f.label)}</div>
       <div class="list-sub">${f.scope === "template" ? `Fixed: ${esc(f.value || "—")}` : "Filled in per invoice"} · key: <code>${esc(f.key)}</code></div></div>
-      <div class="list-actions"><button class="icon-btn" data-act="edit" data-id="${esc(f.id)}" type="button">Edit</button>
+      <div class="list-actions${ui.templateReadOnly ? " hidden" : ""}"><button class="icon-btn" data-act="edit" data-id="${esc(f.id)}" type="button">Edit</button>
       <button class="icon-btn danger" data-act="del" data-id="${esc(f.id)}" type="button">Remove</button></div></div>`)
     .join("");
 }
@@ -678,7 +828,7 @@ $("saveCustomFieldBtn").addEventListener("click", () => {
 // ---------- save / list / delete
 $("saveTemplateBtn").addEventListener("click", () => exclusive("template", () => saveTemplate(readTemplateRecord(), ui.editingTemplate ? ui.editingTemplate.baseVersion : null)));
 $("cancelTemplateEdit").addEventListener("click", async () => {
-  if (ui.templateDirty && !(await confirmDialog("Discard changes?", "Your unsaved changes to this template will be lost.", "Discard"))) return;
+  if (ui.templateDirty && !ui.templateReadOnly && !(await confirmDialog("Discard changes?", "Your unsaved changes to this template will be lost.", "Discard"))) return;
   clearLocalDraft("template");
   clearTemplateForm();
 });
@@ -725,11 +875,14 @@ function renderTemplateList() {
   const counts = {};
   for (const i of store.invoices()) counts[i.templateId] = (counts[i.templateId] || 0) + 1;
   list.innerHTML = templates
-    .map((t) => `<div class="list-row"><div><div class="list-title">${esc(t.label)}</div>
+    .map((t) => {
+      const acts = store.canEdit(t) ? [["edit", "Edit"], ["del", "Delete", true]] : [["edit", "View"]];
+      if (store.isAdmin()) acts.splice(1, 0, ["share", "Share…"]);
+      return `<div class="list-row"><div><div class="list-title">${esc(t.label)}${ownershipHtml(t)}</div>
       <div class="list-sub">${esc(t.business?.name || "—")} · ${counts[t.id] || 0} invoice(s) · next number ${esc(store.suggestInvoiceNumber(t.id))}</div>
-      <div class="list-meta">Updated ${esc(fmtWhen(t.updatedAt))} by ${esc(t.updatedBy || "—")}</div></div>
-      <div class="list-actions"><button class="icon-btn" data-act="edit" data-id="${esc(t.id)}" type="button">Edit</button>
-      <button class="icon-btn danger" data-act="del" data-id="${esc(t.id)}" type="button">Delete</button></div></div>`)
+      <div class="list-meta">Updated ${esc(fmtWhen(t.updatedAt))} by ${esc(personName(t.updatedBy) || "—")}</div></div>
+      <div class="list-actions">${acts.map(([a, label, danger]) => `<button class="icon-btn${danger ? " danger" : ""}" data-act="${a}" data-id="${esc(t.id)}" type="button">${label}</button>`).join("")}</div></div>`;
+    })
     .join("");
 }
 $("templateList").addEventListener("click", async (e) => {
@@ -737,6 +890,7 @@ $("templateList").addEventListener("click", async (e) => {
   if (!btn) return;
   const t = store.template(btn.dataset.id);
   if (!t) return;
+  if (btn.dataset.act === "share") return exclusive(`share-${t.id}`, () => shareDialog("template", t, `the ${t.label} template`));
   if (btn.dataset.act === "edit") {
     if (ui.templateDirty && !(await confirmDialog("Discard changes?", "You have unsaved changes in the template form.", "Discard"))) return;
     clearLocalDraft("template");
@@ -766,6 +920,13 @@ function clearCustomerForm() {
   ui.newCustomerId = M.newId("cus");
   $("customerFormTitle").textContent = "Add a customer";
   $("cancelCustomerEdit").classList.add("hidden");
+  setCustomerReadOnly(false);
+}
+function setCustomerReadOnly(ro) {
+  $("customerReadOnly").classList.toggle("hidden", !ro);
+  for (const id of ["cu-name", "cu-address", "cu-email", "cu-taxid"]) $(id).disabled = ro;
+  $("saveCustomerBtn").classList.toggle("hidden", ro);
+  $("cancelCustomerEdit").textContent = ro ? "Close" : "Cancel edit";
 }
 function fillCustomerForm(c) {
   $("cu-name").value = c.name || "";
@@ -773,8 +934,10 @@ function fillCustomerForm(c) {
   $("cu-email").value = c.email || "";
   $("cu-taxid").value = c.taxid || "";
   ui.editingCustomer = { id: c.id, baseVersion: c.version };
-  $("customerFormTitle").textContent = `Edit customer — ${c.name}`;
+  const ro = !store.canEdit(c);
+  $("customerFormTitle").textContent = `${ro ? "View" : "Edit"} customer — ${c.name}`;
   $("cancelCustomerEdit").classList.remove("hidden");
+  setCustomerReadOnly(ro);
   setStatus($("customerSaveStatus"), "");
 }
 $("cancelCustomerEdit").addEventListener("click", clearCustomerForm);
@@ -830,10 +993,13 @@ function renderCustomerList() {
   const counts = {};
   for (const i of store.invoices()) if (i.customerId) counts[i.customerId] = (counts[i.customerId] || 0) + 1;
   list.innerHTML = customers
-    .map((c) => `<div class="list-row"><div><div class="list-title">${esc(c.name)}</div>
+    .map((c) => {
+      const acts = store.canEdit(c) ? [["edit", "Edit"], ["del", "Delete", true]] : [["edit", "View"]];
+      if (store.isAdmin()) acts.splice(1, 0, ["share", "Share…"]);
+      return `<div class="list-row"><div><div class="list-title">${esc(c.name)}${ownershipHtml(c)}</div>
       <div class="list-sub">${esc(c.taxid ? `GSTIN ${c.taxid}` : c.email || c.address || "—")} · ${counts[c.id] || 0} invoice(s)</div></div>
-      <div class="list-actions"><button class="icon-btn" data-act="edit" data-id="${esc(c.id)}" type="button">Edit</button>
-      <button class="icon-btn danger" data-act="del" data-id="${esc(c.id)}" type="button">Delete</button></div></div>`)
+      <div class="list-actions">${acts.map(([a, label, danger]) => `<button class="icon-btn${danger ? " danger" : ""}" data-act="${a}" data-id="${esc(c.id)}" type="button">${label}</button>`).join("")}</div></div>`;
+    })
     .join("");
 }
 $("customerList").addEventListener("click", async (e) => {
@@ -841,6 +1007,7 @@ $("customerList").addEventListener("click", async (e) => {
   if (!btn) return;
   const c = store.customer(btn.dataset.id);
   if (!c) return;
+  if (btn.dataset.act === "share") return exclusive(`share-${c.id}`, () => shareDialog("customer", c, c.name));
   if (btn.dataset.act === "edit") {
     fillCustomerForm(c);
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -936,6 +1103,7 @@ function newDraft(tpl, client, customerId, date = M.todayISO()) {
     customerId,
     saveCustomer: false,
     number: store.suggestInvoiceNumber(tpl.id),
+    autoNumber: true, // the proposed number, not typed: the server may move it on
     date,
     period: M.monthLabel(date),
     duedate: M.addDaysISO(date, tpl.paymentTermsDays || 0),
@@ -957,6 +1125,24 @@ async function startDraft(draft, label) {
   clearLocalDraft("invoice");
   switchView("invoice");
   openEditor();
+  refineDraftNumber();
+}
+
+// The browser only sees some invoices, so the Worker (which sees the whole
+// bill book) proposes the number; the local guess shows meanwhile.
+async function refineDraftNumber() {
+  const d = ui.draft;
+  if (!d || !d.autoNumber || d.baseVersion != null || !M.isISODate(d.date)) return;
+  try {
+    const n = await store.nextInvoiceNumber(d.templateId, d.date);
+    if (ui.draft === d && d.autoNumber && n && n !== d.number) {
+      d.number = n;
+      $("i-number").value = n;
+      scheduleInvoicePreview();
+    }
+  } catch {
+    /* keep the local guess; the number is checked again when saving */
+  }
 }
 
 $("genAdhocBtn").addEventListener("click", () => {
@@ -1044,7 +1230,22 @@ function renderInvoiceForm() {
   renderItemRows();
   renderSnapshotNote();
   renderInvoicePreview();
+  applyEditorReadOnly();
 }
+
+// Invoices shared with you are view-only (print, download, duplicate).
+function applyEditorReadOnly() {
+  const ro = !!(ui.draft && ui.draft.readOnly);
+  document.querySelectorAll("#editorSection .form-col input, #editorSection .form-col textarea").forEach((el) => (el.disabled = ro));
+  document.querySelectorAll("#editorSection .del-row").forEach((b) => b.classList.toggle("hidden", ro));
+  $("addItem").classList.toggle("hidden", ro);
+  $("saveInvoice").classList.toggle("hidden", ro);
+  $("duplicateOpenInvoice").classList.toggle("hidden", !ro);
+}
+$("duplicateOpenInvoice").addEventListener("click", () => {
+  const rec = ui.draft && store.invoice(ui.draft.id);
+  if (rec) duplicateInvoice(rec);
+});
 
 function renderInvoiceCustomFields() {
   const snap = draftSnapshot();
@@ -1065,6 +1266,10 @@ function renderSnapshotNote() {
   const d = ui.draft;
   const box = $("snapshotNote");
   if (!d) return (box.innerHTML = "");
+  if (d.readOnly) {
+    box.innerHTML = "Shared with you: you can view, print and download it, or duplicate it to make your own invoice.";
+    return;
+  }
   const t = store.template(d.templateId);
   if (d.baseVersion == null || !d.snapshotId) {
     box.innerHTML = t ? `When you save, ${esc(t.label)}'s current details and design are frozen into this invoice, so later template changes won't alter it.` : "This invoice's template no longer exists.";
@@ -1117,7 +1322,7 @@ function renderItemRows() {
       <td class="col-rate"><input type="number" class="f-rate num" min="0" step="0.01" aria-label="Price" value="${esc(item.rate)}"></td>
       <td class="col-tax"><input type="number" class="f-tax num" min="0" step="0.5" aria-label="Tax percent" value="${esc(item.tax)}"></td>
       <td class="col-amt"><span class="row-amt num">${esc(money((Number(item.qty) || 0) * (Number(item.rate) || 0), snap ? snap.currency : "₹"))}</span></td>
-      <td class="col-del"><button class="del-row" type="button" title="Remove item" aria-label="Remove item">&times;</button></td>`;
+      <td class="col-del"><button class="del-row${ui.draft.readOnly ? " hidden" : ""}" type="button" title="Remove item" aria-label="Remove item">&times;</button></td>`;
     body.appendChild(tr);
   }
 }
@@ -1156,6 +1361,7 @@ $("addItem").addEventListener("click", () => {
 for (const [id, key] of [["i-number", "number"], ["i-period", "period"], ["i-duedate", "duedate"], ["i-notes", "notes"]]) {
   $(id).addEventListener("input", (e) => {
     ui.draft[key] = e.target.value;
+    if (id === "i-number") ui.draft.autoNumber = false; // typed by the user: never changed silently
     draftChanged();
   });
 }
@@ -1171,6 +1377,7 @@ $("i-date").addEventListener("input", (e) => {
     const tpl = store.template(ui.draft.templateId);
     ui.draft.duedate = M.addDaysISO(e.target.value, tpl ? tpl.paymentTermsDays : 0);
     $("i-duedate").value = ui.draft.duedate;
+    refineDraftNumber();
   }
   draftChanged();
 });
@@ -1247,23 +1454,29 @@ async function saveInvoiceFlow() {
       d.saveCustomer = false;
       record.customerId = d.customerId;
     }
-    const res = await store.saveInvoice({ record, baseVersion: d.baseVersion, useCurrentTemplate: d.useCurrentTemplate || d.baseVersion == null, originalNumber: d.originalNumber });
-    Object.assign(d, { baseVersion: res.record.version, originalNumber: res.record.number, snapshotId: res.record.snapshotId, useCurrentTemplate: false, dirty: false });
+    const res = await store.saveInvoice({ record, baseVersion: d.baseVersion, useCurrentTemplate: d.useCurrentTemplate || d.baseVersion == null, autoNumber: d.autoNumber });
+    Object.assign(d, { baseVersion: res.record.version, originalNumber: res.record.number, number: res.record.number, snapshotId: res.record.snapshotId, useCurrentTemplate: false, autoNumber: false, dirty: false });
     clearLocalDraft("invoice");
     $("globalNotice").innerHTML = "";
     d.label = `Invoice ${res.record.number} — ${res.record.client.name}`;
     refreshSelectionUI();
-    setStatus(status, `Invoice ${esc(res.record.number)} — ${commitHtml(res.commit)}`, "ok");
-    toast(`Invoice ${res.record.number} saved`);
+    $("i-number").value = res.record.number;
+    const moved = res.renumbered ? ` Number ${esc(res.renumbered.from)} was taken a moment ago, so it was saved as <b>${esc(res.renumbered.to)}</b>.` : "";
+    setStatus(status, `Invoice ${esc(res.record.number)} — ${commitHtml(res.commit)}${moved}`, "ok");
+    toast(res.renumbered ? `Saved as ${res.record.number} (${res.renumbered.from} was just taken)` : `Invoice ${res.record.number} saved`);
+    if (res.renumbered) renderInvoicePreview();
   } catch (e) {
     if (e.code === "NUMBER_TAKEN") {
       const clash = e.details.clash || {};
-      const next = store.suggestInvoiceNumber(d.templateId);
+      const next = e.details.next || store.suggestInvoiceNumber(d.templateId);
       setStatus(status, "That number is taken — nothing was saved.", "err");
+      const usedBy = clash.hidden || !clash.id
+        ? "another invoice in this bill book"
+        : `the ${esc(templateLabelOf(clash))} invoice for <b>${esc(clash.client?.name || "another customer")}</b> dated ${esc(fmtDate(clash.date))}${clash.createdBy ? ` (saved by ${esc(personName(clash.createdBy))})` : ""}`;
       const v = await dialog({
         title: "Invoice number already used",
-        bodyHtml: `<p>Number <b>${esc(record.number)}</b> is already used by the ${esc(templateLabelOf(clash))} invoice for <b>${esc(clash.client?.name || "another customer")}</b> dated ${esc(fmtDate(clash.date))}${clash.createdBy ? ` (saved by ${esc(clash.createdBy)})` : ""}. Nothing was saved and your invoice is still open.</p>`,
-        actions: [{ label: "Edit number", value: "edit" }, { label: `Use ${next}`, kind: "primary", value: "next" }],
+        bodyHtml: `<p>Number <b>${esc(record.number)}</b> is already used by ${usedBy}. Nothing was saved and your invoice is still open.</p>`,
+        actions: next ? [{ label: "Edit number", value: "edit" }, { label: `Use ${next}`, kind: "primary", value: "next" }] : [{ label: "Edit number", kind: "primary", value: "edit" }],
       });
       if (v === "next") {
         d.number = next;
@@ -1306,9 +1519,11 @@ function loadInvoiceIntoEditor(rec, label) {
     customValues: d.customValues || {},
     client: { name: "", address: "", email: "", taxid: "", ...d.client },
     useCurrentTemplate: false,
+    autoNumber: false,
+    readOnly: !store.canEdit(rec),
     saveCustomer: false,
     dirty: false,
-    label: label || `Invoice ${rec.number} — ${rec.client?.name || ""}`,
+    label: label || `Invoice ${rec.number} — ${rec.client?.name || ""}${store.canEdit(rec) ? "" : " (shared with you)"}`,
   };
   clearLocalDraft("invoice");
   $("globalNotice").innerHTML = "";
@@ -1381,12 +1596,23 @@ function populateHistoryFilter() {
   }
   sel.innerHTML = `<option value="">All templates</option>${[...labels].map(([id, l]) => `<option value="${esc(id)}">${esc(l)}</option>`).join("")}`;
   if ([...labels.keys()].includes(prev)) sel.value = prev;
+  if (store.isAdmin()) {
+    const own = $("historyOwner");
+    const was = own.value;
+    const people = new Map(ui.users.map((u) => [u.id, u.name]));
+    for (const inv of store.invoices({ all: true })) {
+      const o = store.ownerOf(inv);
+      if (o && !people.has(o)) people.set(o, o);
+    }
+    own.innerHTML = `<option value="">Everyone's invoices</option>${[...people].map(([id, n]) => `<option value="${esc(id)}">${esc(id === store.user.id ? "My invoices" : n)}</option>`).join("")}`;
+    if (people.has(was)) own.value = was;
+  }
 }
-for (const id of ["historySearch", "historyTemplate", "historySort", "historyPeriod", "historyFrom", "historyTo", "historyMin", "historyMax"]) {
+for (const id of ["historySearch", "historyTemplate", "historyOwner", "historySort", "historyPeriod", "historyFrom", "historyTo", "historyMin", "historyMax"]) {
   $(id).addEventListener("input", () => renderHistory());
 }
 $("historyClear").addEventListener("click", () => {
-  for (const id of ["historySearch", "historyTemplate", "historyFrom", "historyTo", "historyMin", "historyMax"]) $(id).value = "";
+  for (const id of ["historySearch", "historyTemplate", "historyOwner", "historyFrom", "historyTo", "historyMin", "historyMax"]) $(id).value = "";
   $("historyPeriod").value = "all";
   renderHistory();
 });
@@ -1413,11 +1639,18 @@ function historyFilter() {
 function invoiceRow(r, actions) {
   const snap = store.snapshotOf(r) || {};
   const tplLabel = (store.template(r.templateId) || {}).label || snap.label || "Deleted template";
-  const deleted = r.deletedAt ? ` · deleted ${esc(fmtDate(r.deletedAt.slice(0, 10)))} by ${esc(r.deletedBy || "—")}` : "";
-  return `<div class="list-row"><div><div class="list-title">${esc(r.client?.name || "—")}</div>
+  const deleted = r.deletedAt ? ` · deleted ${esc(fmtDate(r.deletedAt.slice(0, 10)))} by ${esc(personName(r.deletedBy) || "—")}` : "";
+  return `<div class="list-row"><div><div class="list-title">${esc(r.client?.name || "—")}${ownershipHtml(r)}</div>
     <div class="list-sub">${esc(r.number)} · ${esc(tplLabel)} · ${esc(fmtDate(r.date))} · ${esc(money(r.totals ? r.totals.grand : 0, snap.currency))}${deleted}</div>
-    <div class="list-meta">Saved ${esc(fmtWhen(r.updatedAt))} by ${esc(r.updatedBy || "—")}</div></div>
+    <div class="list-meta">Saved ${esc(fmtWhen(r.updatedAt))} by ${esc(personName(r.updatedBy) || "—")}</div></div>
     <div class="list-actions">${actions.map(([act, label, danger]) => `<button class="icon-btn${danger ? " danger" : ""}" data-act="${act}" data-id="${esc(r.id)}" type="button">${label}</button>`).join("")}</div></div>`;
+}
+
+function rowActions(r, deleted) {
+  if (!store.canEdit(r)) return [["open", "View"], ["dup", "Duplicate"]];
+  const acts = deleted ? [["restore", "Restore"], ["purge", "Delete forever", true]] : [["open", "Open"], ["dup", "Duplicate"], ["del", "Delete", true]];
+  if (store.isAdmin() && !deleted) acts.splice(2, 0, ["share", "Share…"]);
+  return acts;
 }
 
 function renderHistory() {
@@ -1430,15 +1663,17 @@ function renderHistory() {
     amount: (a, b) => grandOf(b) - grandOf(a) || (b.date || "").localeCompare(a.date || ""),
     updated: (a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""),
   };
-  const active = M.filterInvoices(store.invoices(), filter).sort(sorters[sort] || sorters.date);
+  const owner = $("historyOwner").value;
+  const mine = (r) => !owner || store.ownerOf(r) === owner;
+  const active = M.filterInvoices(store.invoices().filter(mine), filter).sort(sorters[sort] || sorters.date);
   ui.history = { filter, summary: M.summarizeInvoices(active, currencyOfInvoice) };
   renderHistorySummary();
   $("historyList").innerHTML = active.length
-    ? active.map((r) => invoiceRow(r, [["open", "Open"], ["dup", "Duplicate"], ["del", "Delete", true]])).join("")
+    ? active.map((r) => invoiceRow(r, rowActions(r, false))).join("")
     : `<div class="empty-state">${store.invoices().length ? "No invoices match." : "No invoices saved yet."}</div>`;
-  const deleted = store.invoices({ deleted: true }).sort((a, b) => (b.deletedAt || "").localeCompare(a.deletedAt || ""));
+  const deleted = store.invoices({ deleted: true }).filter((r) => mine(r) && store.canEdit(r)).sort((a, b) => (b.deletedAt || "").localeCompare(a.deletedAt || ""));
   $("deletedCard").classList.toggle("hidden", !deleted.length);
-  $("deletedList").innerHTML = deleted.map((r) => invoiceRow(r, [["restore", "Restore"], ["purge", "Delete forever", true]])).join("");
+  $("deletedList").innerHTML = deleted.map((r) => invoiceRow(r, rowActions(r, true))).join("");
 }
 
 // Totals line, monthly/rate summary and CSV exports for the invoices shown.
@@ -1504,6 +1739,20 @@ $("historySummary").addEventListener("click", (e) => {
   }
 });
 
+// A new invoice of your own, copied from an existing one.
+async function duplicateInvoice(rec) {
+  const tpl = store.template(rec.templateId);
+  if (!tpl) return toast("That invoice's template isn't available — can't duplicate it");
+  // Only link the customer if this person can use it.
+  const customerId = rec.customerId && store.customer(rec.customerId) ? rec.customerId : null;
+  const d = newDraft(tpl, { name: "", address: "", email: "", taxid: "", ...structuredClone(rec.client) }, customerId, rec.date);
+  Object.assign(d, { period: rec.period, duedate: rec.duedate, notes: rec.notes || "", customValues: structuredClone(rec.customValues || {}) });
+  d.items = structuredClone(rec.items).map((it) => ({ ...it, _key: `it${++itemKey}` }));
+  d.dirty = true;
+  await startDraft(d, `${tpl.label} → ${rec.client?.name || ""} (duplicate of ${rec.number})`);
+  toast(`Duplicated as ${d.number} — remember to save it`);
+}
+
 async function historyAction(act, id) {
   const rec = store.invoice(id);
   if (!rec) return;
@@ -1512,17 +1761,8 @@ async function historyAction(act, id) {
     loadInvoiceIntoEditor(rec);
     return;
   }
-  if (act === "dup") {
-    const tpl = store.template(rec.templateId);
-    if (!tpl) return toast("That invoice's template was deleted — can't duplicate it");
-    const d = newDraft(tpl, { name: "", address: "", email: "", taxid: "", ...structuredClone(rec.client) }, rec.customerId, rec.date);
-    Object.assign(d, { period: rec.period, duedate: rec.duedate, notes: rec.notes || "", customValues: structuredClone(rec.customValues || {}) });
-    d.items = structuredClone(rec.items).map((it) => ({ ...it, _key: `it${++itemKey}` }));
-    d.dirty = true;
-    await startDraft(d, `${tpl.label} → ${rec.client?.name || ""} (duplicate of ${rec.number})`);
-    toast(`Duplicated as ${d.number} — remember to save it`);
-    return;
-  }
+  if (act === "dup") return duplicateInvoice(rec);
+  if (act === "share") return shareDialog("invoice", rec, `invoice ${rec.number}`);
   const verbs = {
     del: ["Move to Recently deleted?", `Invoice ${rec.number} for ${rec.client?.name} will be moved to “Recently deleted”. You can restore it any time.`, "Delete"],
     purge: ["Delete permanently?", `Invoice ${rec.number} will be removed from the app. It stays recoverable from the GitHub history, but its number can then be reused.`, "Delete forever"],
@@ -1547,6 +1787,157 @@ for (const listId of ["historyList", "deletedList"]) {
     if (btn) exclusive(`hist-${btn.dataset.id}`, () => historyAction(btn.dataset.act, btn.dataset.id));
   });
 }
+
+// ================================================================ SETTINGS: account + people
+
+function renderSettings() {
+  const u = store.user;
+  if (!u) return;
+  $("accountInfo").innerHTML = `Signed in as <b>${esc(u.name)}</b> (username <code>${esc(u.id)}</code>)${store.isAdmin() ? " · <b>Admin</b>" : ""}.`;
+  $("pw-username").value = u.id;
+  $("passwordBlock").classList.toggle("hidden", store.bootstrap);
+  $("passwordManaged").classList.toggle("hidden", !store.bootstrap);
+  $("usersCard").classList.toggle("hidden", !store.isAdmin());
+  if (store.isAdmin()) renderUserList();
+}
+
+$("changePasswordBtn").addEventListener("click", () =>
+  exclusive("password", async () => {
+    const status = $("passwordStatus");
+    const current = $("pw-current").value;
+    const next = $("pw-new").value;
+    if (next.length < 12) return setStatus(status, "Use at least 12 characters.", "err");
+    const btn = $("changePasswordBtn");
+    setBusy(btn, true);
+    try {
+      await store.changePassword(current, next);
+      $("pw-current").value = "";
+      $("pw-new").value = "";
+      setStatus(status, "Password changed. Other devices are signed out.", "ok");
+    } catch (e) {
+      setStatus(status, esc(e.message), "err");
+    } finally {
+      setBusy(btn, false);
+    }
+  }),
+);
+
+$("signOutAllBtn").addEventListener("click", async () => {
+  if (!(await confirmDialog("Sign out on all devices?", "Every device signed in to your account, including this one, will need to sign in again.", "Sign out everywhere"))) return;
+  try {
+    await store.signOutEverywhere();
+  } catch (e) {
+    return toast(describeError(e));
+  }
+  clearLocalDraft("invoice");
+  clearLocalDraft("template");
+  await store.logout();
+  window.location.reload();
+});
+
+const inviteUrl = (token) => `${window.location.origin}${window.location.pathname}#invite=${token}`;
+
+async function showLinkDialog(user, invite, resetting) {
+  const url = inviteUrl(invite.token);
+  const p = dialog({
+    title: resetting ? `New sign-in link for ${user.name}` : `Invite link for ${user.name}`,
+    bodyHtml: `<p>Send this link to ${esc(user.name)}${resetting ? " to set a new password (the old one keeps working until then)" : ""}. It works once and expires on ${esc(fmtDate(invite.expiresAt.slice(0, 10)))}. Anyone with the link can set the password, so send it privately.</p>
+      <div class="link-box"><input type="text" id="inviteLinkField" readonly value="${esc(url)}" aria-label="Invite link"><button class="btn btn-ghost" id="copyInviteLink" type="button">Copy</button></div>
+      <p class="section-hint">Their username is <b>${esc(user.id)}</b>.</p>`,
+    actions: [{ label: "Done", kind: "primary", value: true }],
+  });
+  $("copyInviteLink").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(url);
+      toast("Link copied");
+    } catch {
+      $("inviteLinkField").select();
+      toast("Press Ctrl+C (or ⌘C) to copy");
+    }
+  });
+  await p;
+}
+
+function renderUserList() {
+  const me = store.user.id;
+  const rows = ui.users.map((u) => {
+    const status = u.status === "invited" ? `<span class="badge">invite not used yet</span>` : u.status === "disabled" ? `<span class="badge danger">disabled</span>` : "";
+    const role = u.bootstrap ? "Emergency admin (USERS secret)" : u.role === "admin" ? "Admin" : "User";
+    const last = u.lastLoginAt ? `last signed in ${esc(fmtWhen(u.lastLoginAt))}` : "never signed in";
+    const acts = [];
+    if (!u.bootstrap) {
+      acts.push(["link", u.status === "invited" ? "New invite link" : "Password reset link"]);
+      if (u.id !== me) {
+        acts.push(["role", u.role === "admin" ? "Make user" : "Make admin"]);
+        acts.push(u.status === "disabled" ? ["enable", "Enable"] : ["disable", "Disable", true]);
+        acts.push(["remove", "Remove", true]);
+      }
+    }
+    return `<div class="list-row"><div><div class="list-title">${esc(u.name)} <span class="muted">${esc(u.id)}</span>${u.id === me ? ' <span class="badge">you</span>' : ""} ${status}</div>
+      <div class="list-sub">${esc(role)}${u.email ? ` · ${esc(u.email)}` : ""}</div>
+      <div class="list-meta">${last}</div></div>
+      <div class="list-actions">${acts.map(([a, label, danger]) => `<button class="icon-btn${danger ? " danger" : ""}" data-act="${a}" data-id="${esc(u.id)}" type="button">${label}</button>`).join("")}</div></div>`;
+  });
+  $("userList").innerHTML = rows.join("") || '<div class="empty-state">No one yet.</div>';
+}
+
+$("userList").addEventListener("click", (e) => {
+  const btn = e.target.closest(".icon-btn");
+  if (!btn) return;
+  const u = ui.users.find((x) => x.id === btn.dataset.id);
+  if (!u) return;
+  exclusive(`user-${u.id}`, async () => {
+    try {
+      const act = btn.dataset.act;
+      if (act === "link") {
+        const out = await store.resetUser(u.id);
+        await showLinkDialog(u, out.invite, u.status !== "invited");
+      } else if (act === "role") {
+        const role = u.role === "admin" ? "user" : "admin";
+        const body = role === "admin" ? `${u.name} will see and be able to change everything, and manage people.` : `${u.name} will only see their own data and what's shared with them.`;
+        if (!(await confirmDialog(role === "admin" ? `Make ${u.name} an admin?` : `Make ${u.name} a user?`, body, role === "admin" ? "Make admin" : "Make user"))) return;
+        await store.updateUser({ id: u.id, role });
+      } else if (act === "disable") {
+        if (!(await confirmDialog(`Disable ${u.name}?`, `${u.name} is signed out everywhere and can't sign in until you enable them again. Their data stays.`, "Disable"))) return;
+        await store.updateUser({ id: u.id, status: "disabled" });
+      } else if (act === "enable") {
+        await store.updateUser({ id: u.id, status: "active" });
+      } else if (act === "remove") {
+        if (!(await confirmDialog(`Remove ${u.name}?`, `${u.name} can no longer sign in. Everything they created stays in Ledger (you can still see it and share it with others).`, "Remove"))) return;
+        await store.deleteUser(u.id);
+      }
+      await loadPeople();
+      renderUserList();
+      refreshAll();
+    } catch (err) {
+      toast(describeError(err));
+    }
+  });
+});
+
+$("inviteBtn").addEventListener("click", () =>
+  exclusive("invite", async () => {
+    const status = $("inviteStatus");
+    const id = $("nu-id").value.trim().toLowerCase();
+    const name = $("nu-name").value.trim();
+    if (!/^[a-z0-9._-]{1,64}$/.test(id)) return setStatus(status, "Username: letters, digits, dot, dash or underscore.", "err");
+    const btn = $("inviteBtn");
+    setBusy(btn, true, "Creating…");
+    try {
+      const out = await store.createUser({ id, name: name || id, email: $("nu-email").value.trim(), role: $("nu-role").value });
+      for (const f of ["nu-id", "nu-name", "nu-email"]) $(f).value = "";
+      $("nu-role").value = "user";
+      setStatus(status, "");
+      await loadPeople();
+      renderUserList();
+      await showLinkDialog(out.user, out.invite, false);
+    } catch (e) {
+      setStatus(status, esc(e.message), "err");
+    } finally {
+      setBusy(btn, false);
+    }
+  }),
+);
 
 // ================================================================ drafts on start
 

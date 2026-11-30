@@ -8,7 +8,8 @@
 //   http://localhost:8787   the REAL Worker code (worker/worker.js) running in Node
 //                           against an in-process mock of the GitHub API whose
 //                           "repository" is stored as plain files in .dev-data/repo
-// Dev users (local only): amar / amar-dev-password, priya / priya-dev-password
+// Dev users (local only): amar / amar-dev-password (admin, as if from the USERS
+// secret), priya / priya-dev-password and ravi / ravi-dev-password (users)
 //
 // Dev-only helpers on the API port (never part of the real Worker):
 //   POST /__dev/fail?status=500&path=/contents/&times=1   inject a GitHub failure
@@ -63,12 +64,17 @@ const env = {
   ALLOWED_ORIGINS: `${SITE},http://127.0.0.1:${PORT}`,
   USERS: JSON.stringify({
     amar: { name: "Amar", email: "amar@example.com", hash: await hash("amar-dev-password") },
-    priya: { name: "Priya", email: "priya@example.com", hash: await hash("priya-dev-password") },
   }),
   SESSIONS: createMemoryKV(),
-  LOGIN_LIMITER: createMemoryRateLimiter(5),
+  LOGIN_LIMITER: createMemoryRateLimiter(30),
   SESSION_TTL_HOURS: "12",
 };
+// Users invited "from the app" (stored in KV like on Cloudflare).
+for (const [id, name] of [["priya", "Priya"], ["ravi", "Ravi"]]) {
+  const now = new Date().toISOString();
+  await env.SESSIONS.put(`user:${id}`, JSON.stringify({ id, name, email: `${id}@example.com`, role: "user", status: "active", hash: await hash(`${id}-dev-password`), epoch: 0, createdAt: now, createdBy: "amar", updatedAt: now }));
+}
+await env.SESSIONS.put("users:index", JSON.stringify(["priya", "ravi"]));
 
 // ---------------------------------------------------------------- API server
 async function readBody(req) {
@@ -96,7 +102,7 @@ async function devRoute(req, url, res) {
   }
   if (url.pathname === "/__dev/commits") return send(200, gh.commits.map(({ sha, message, author, path: p, date }) => ({ sha, message, author, path: p, date })));
   if (url.pathname === "/__dev/expire-sessions" && req.method === "POST") {
-    env.SESSIONS.map.clear();
+    for (const k of [...env.SESSIONS.map.keys()]) if (k.startsWith("sess:")) env.SESSIONS.map.delete(k);
     return send(200, { ok: true });
   }
   return send(404, { error: "unknown dev route" });
@@ -147,6 +153,6 @@ http
   })
   .listen(PORT, () => {
     console.log(`Ledger app → ${SITE}`);
-    console.log("Dev users: amar / amar-dev-password, priya / priya-dev-password");
+    console.log("Dev users: amar / amar-dev-password (admin), priya / priya-dev-password and ravi / ravi-dev-password (users)");
     console.log(`Mock repository files: ${repoDir}`);
   });

@@ -528,6 +528,49 @@ export function monthlyCsv(summary) {
   return toCSV([header, ...rows, total]);
 }
 
+// ---------------------------------------------------------------- ownership + sharing
+//
+// SECURITY: these decide who may see and change records. The Worker enforces
+// them on every request; the browser uses the same functions only to show or
+// hide buttons. `user` is {id, role}; `legacyOwner` owns records saved before
+// owners existed.
+
+// Fields only the server sets; whatever a client sends for them is ignored.
+export const MANAGED_FIELDS = ["ownerId", "sharedWith", "book", "sends"];
+
+export const ownerOf = (rec, legacyOwner) => (rec && rec.ownerId) || legacyOwner || null;
+export const isAdmin = (user) => !!user && user.role === "admin";
+export function canSee(user, rec, legacyOwner) {
+  if (!user || !rec) return false;
+  return isAdmin(user) || ownerOf(rec, legacyOwner) === user.id || (Array.isArray(rec.sharedWith) && rec.sharedWith.includes(user.id));
+}
+export function canEdit(user, rec, legacyOwner) {
+  if (!user || !rec) return false;
+  return isAdmin(user) || ownerOf(rec, legacyOwner) === user.id;
+}
+
+// Invoice numbers are a "bill book" per template owner: everyone billing with
+// a template draws from its owner's series.
+export function bookOf(inv, templatesById, legacyOwner) {
+  return (inv && inv.book) || ownerOf(templatesById && templatesById.get(inv.templateId), legacyOwner) || legacyOwner || null;
+}
+
+// The financial year before "2026-27" is "2025-26" (or "2025" before "2026").
+export function previousFiscalYear(fy) {
+  const m = /^(\d{4})(?:-(\d{2}))?$/.exec(String(fy || ""));
+  if (!m) return null;
+  const y = Number(m[1]) - 1;
+  return m[2] === undefined ? String(y) : `${y}-${String((y + 1) % 100).padStart(2, "0")}`;
+}
+
+export function stripMeta(r) {
+  if (!r) return r;
+  const out = { ...r };
+  for (const k of ["version", "createdAt", "createdBy", "updatedAt", "updatedBy", "deletedAt", "deletedBy", "totals", ...MANAGED_FIELDS]) delete out[k];
+  return out;
+}
+export const sameContent = (a, b) => canonicalJSON(stripMeta(a)) === canonicalJSON(stripMeta(b));
+
 // ---------------------------------------------------------------- numbering
 
 export function normalizeNumber(n) {

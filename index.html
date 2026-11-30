@@ -61,6 +61,7 @@
       <button class="tab" data-view="customers" role="tab">Customers</button>
       <button class="tab active" data-view="invoice" role="tab">New invoice</button>
       <button class="tab" data-view="history" role="tab">History</button>
+      <button class="tab" data-view="settings" role="tab">Settings</button>
     </div>
     <div class="account-bar">
       <span class="sync-pill st-loading" id="syncPill" role="status" aria-live="polite"><span class="dot"></span><span id="syncLabel">Loading…</span></span>
@@ -77,6 +78,7 @@
     <div id="templateDraftNotice"></div>
     <div class="card">
       <div class="section-title" id="templateFormTitle">Add a business template</div>
+      <div class="notice hidden" id="templateReadOnly"><span>Shared with you by the admin: you can bill with it, but not change it.</span></div>
       <p class="section-hint">A template is a business identity you invoice from — its own name, tax ID, bank details and invoice numbering.</p>
       <div class="field-grid">
         <div class="field full"><label for="t-label">Template label</label><input type="text" id="t-label" placeholder="e.g. Freelance Design, Consulting LLC"></div>
@@ -162,6 +164,7 @@
   <div class="view" id="view-customers">
     <div class="card">
       <div class="section-title" id="customerFormTitle">Add a customer</div>
+      <div class="notice hidden" id="customerReadOnly"><span>Shared with you by the admin: you can bill this customer, but not change their details.</span></div>
       <p class="section-hint">Fixed details, saved once. Invoices keep their own copy, so editing a customer never changes past invoices.</p>
       <div class="field-grid">
         <div class="field full"><label for="cu-name">Customer name</label><input type="text" id="cu-name" placeholder="Client or company name"></div>
@@ -282,6 +285,7 @@
           <button class="btn btn-primary" id="saveInvoice" type="button">Save invoice</button>
           <button class="btn btn-ghost" id="downloadPdf" type="button">Download PDF</button>
           <button class="btn btn-ghost" id="printInvoice" type="button">Print</button>
+          <button class="btn btn-ghost hidden" id="duplicateOpenInvoice" type="button">Duplicate as my invoice</button>
         </div>
         <div class="save-status" id="invoiceSaveStatus" style="margin-top:10px;" aria-live="polite"></div>
       </div>
@@ -300,6 +304,7 @@
       <div class="history-tools">
         <input type="search" id="historySearch" placeholder="Search number, customer, GSTIN, item, notes" aria-label="Search invoices">
         <select id="historyTemplate" aria-label="Filter by template"></select>
+        <select id="historyOwner" class="hidden" aria-label="Filter by person"></select>
         <select id="historySort" aria-label="Sort invoices">
           <option value="date">Newest date first</option>
           <option value="number">Number (high → low)</option>
@@ -330,6 +335,50 @@
       <div class="section-title">Recently deleted</div>
       <p class="section-hint">Deleted invoices are kept here so nothing is lost. Restore one, or remove it for good (it stays in the GitHub history).</p>
       <div id="deletedList"></div>
+    </div>
+  </div>
+
+  <!-- SETTINGS -->
+  <div class="view" id="view-settings">
+    <div class="card">
+      <div class="section-title">Your account</div>
+      <p class="section-hint" id="accountInfo"></p>
+      <div id="passwordBlock">
+        <input type="text" id="pw-username" autocomplete="username" class="hidden" tabindex="-1" aria-hidden="true">
+        <div class="field-grid">
+          <div class="field"><label for="pw-current">Current password</label><input type="password" id="pw-current" autocomplete="current-password"></div>
+          <div class="field"><label for="pw-new">New password (12+ characters)</label><input type="password" id="pw-new" autocomplete="new-password"></div>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="changePasswordBtn" type="button">Change password</button>
+          <span class="save-status" id="passwordStatus" aria-live="polite"></span>
+        </div>
+      </div>
+      <p class="section-hint hidden" id="passwordManaged">You're an emergency admin: your password is set in the <code>USERS</code> secret on Cloudflare. Change it with <code>worker/hash-password.mjs</code> (see the README).</p>
+      <div class="btn-row">
+        <button class="btn btn-ghost" id="signOutAllBtn" type="button">Sign out on all devices</button>
+      </div>
+    </div>
+
+    <div class="card hidden" id="usersCard">
+      <div class="section-title">People</div>
+      <p class="section-hint">Everyone who can sign in. Users see only their own templates, customers and invoices, plus what you share with them (to use, not change). Admins see and can change everything.</p>
+      <div id="userList"></div>
+      <div class="section-title" style="margin-top:22px;">Invite someone</div>
+      <p class="section-hint">You'll get a link (valid 7 days, works once) to send them. They choose their own password.</p>
+      <div class="field-grid">
+        <div class="field"><label for="nu-name">Name</label><input type="text" id="nu-name" placeholder="e.g. Priya Sharma"></div>
+        <div class="field"><label for="nu-id">Username (to sign in)</label><input type="text" id="nu-id" autocapitalize="none" spellcheck="false" placeholder="e.g. priya"></div>
+        <div class="field"><label for="nu-email">Email (optional)</label><input type="email" id="nu-email"></div>
+        <div class="field">
+          <label for="nu-role">Role</label>
+          <select id="nu-role"><option value="user">User: own data + what you share</option><option value="admin">Admin: everything</option></select>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button class="btn btn-primary" id="inviteBtn" type="button">Create invite link</button>
+        <span class="save-status" id="inviteStatus" aria-live="polite"></span>
+      </div>
     </div>
   </div>
 </div>
