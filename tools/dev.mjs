@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fully local development environment — no Cloudflare or GitHub account needed.
 //
-//   node tools/dev.mjs [--port 8080] [--api-port 8787] [--data .dev-data] [--seed <dir-containing-data/>]
+//   node tools/dev.mjs [--port 8080] [--api-port 8787] [--data .dev-data] [--seed <dir-containing-data/>] [--require-mfa]
 //
 // Starts:
 //   http://localhost:8080   the app (static files, CSP pointed at the local API)
@@ -68,6 +68,9 @@ const env = {
   SESSIONS: createMemoryKV(),
   LOGIN_LIMITER: createMemoryRateLimiter(30),
   SESSION_TTL_HOURS: "12",
+  // Local only: a fixed, public key. Never use it on Cloudflare.
+  DATA_KEY: "bGVkZ2VyLWxvY2FsLWRldi1rZXktbm90LWZvci11c2U=",
+  REQUIRE_ADMIN_MFA: process.argv.includes("--require-mfa") ? "true" : "false",
 };
 // Users invited "from the app" (stored in KV like on Cloudflare).
 for (const [id, name] of [["priya", "Priya"], ["ravi", "Ravi"]]) {

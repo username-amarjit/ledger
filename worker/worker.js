@@ -9,16 +9,19 @@
 //   github.js  the only code that talks to GitHub; private-repository check
 //
 // Bindings / config (see wrangler.toml.example):
-//   secrets: GITHUB_TOKEN, USERS
+//   secrets: GITHUB_TOKEN, USERS, DATA_KEY (encrypts stored second-factor and
+//            mail secrets)
 //   vars:    GITHUB_OWNER, GITHUB_REPO, GITHUB_BRANCH, ALLOWED_ORIGINS,
 //            SESSION_TTL_HOURS, REMEMBER_TTL_DAYS, LEGACY_OWNER (optional),
+//            REQUIRE_ADMIN_MFA ("true" unless set to "false"),
 //            GITHUB_API (tests only)
-//   KV:      SESSIONS (sessions, users, invites)
+//   KV:      SESSIONS (sessions, users, invites, sign-in challenges)
 //   rate limiters (optional but recommended): LOGIN_LIMITER, API_LIMITER
 import { HttpError, b64url, utf8ToBase64, readJsonBody, rateLimit, requireKV } from "./common.js";
 import { DATA_PATH_RE, sanitizeMessage, assertPrivateRepo } from "./github.js";
 import * as auth from "./auth.js";
 import * as data from "./data.js";
+import * as mfa from "./mfa.js";
 
 export const API_VERSION = 2;
 
@@ -80,6 +83,9 @@ async function route(request, env) {
   // ---- public
   if (method === "GET" && path === "/api/health") return ok({ ok: true, service: "ledger-api", api: API_VERSION });
   if (method === "POST" && path === "/api/login") return ok(await auth.handleLogin(request, env));
+  if (method === "POST" && path === "/api/login/code") return ok(await mfa.handleLoginCode(request, env));
+  if (method === "POST" && path === "/api/passkey/options") return ok(await mfa.handlePasskeyLoginOptions(request, env));
+  if (method === "POST" && path === "/api/passkey/login") return ok(await mfa.handlePasskeyLogin(request, env));
   if (method === "POST" && path === "/api/invite/inspect") return ok(await auth.handleInviteInspect(request, env));
   if (method === "POST" && path === "/api/invite/accept") return ok(await auth.handleInviteAccept(request, env));
   if (method === "POST" && path === "/api/logout") {
@@ -89,21 +95,40 @@ async function route(request, env) {
   }
 
   // ---- signed in
-  const { user, session } = await auth.authenticate(request, env);
+  const { user, session, setupRequired } = await auth.authenticate(request, env);
   if (!(await rateLimit(env.API_LIMITER, `user:${user.id}`))) {
     throw new HttpError(429, "RATE_LIMITED", "Too many requests. Slow down for a moment.", { retryAfter: 60 });
   }
   if (method === "GET" && path === "/api/session") {
-    return ok({ user: auth.publicUser(user), expiresAt: new Date(session.exp).toISOString(), legacyOwner: auth.legacyOwner(env), bootstrap: !!user.bootstrap, api: API_VERSION });
+    return ok({
+      user: auth.publicUser(user),
+      expiresAt: new Date(session.exp).toISOString(),
+      legacyOwner: auth.legacyOwner(env),
+      bootstrap: !!user.bootstrap,
+      mfa: { ...mfa.mfaView(env, user), setupRequired },
+      api: API_VERSION,
+    });
   }
-  if (method === "POST" && path === "/api/me/password") return ok(await auth.handleChangePassword(request, env, user));
+  // ---- your own second factors (allowed while an admin still has to set one up)
+  if (method === "POST" && path === "/api/me/passkeys/options") return ok(await mfa.handlePasskeyRegisterOptions(request, env, user));
+  if (method === "POST" && path === "/api/me/passkeys/register") return ok(await mfa.handlePasskeyRegister(request, env, user));
+  if (method === "POST" && path === "/api/me/passkeys/remove") return ok(await mfa.handlePasskeyRemove(request, env, user));
+  if (method === "POST" && path === "/api/me/totp/setup") return ok(await mfa.handleTotpSetup(env, user));
+  if (method === "POST" && path === "/api/me/totp/confirm") return ok(await mfa.handleTotpConfirm(request, env, user));
+  if (method === "POST" && path === "/api/me/totp/remove") return ok(await mfa.handleTotpRemove(env, user));
   if (method === "POST" && path === "/api/me/signout-all") return ok(await auth.handleSignOutEverywhere(env, user));
+  if (setupRequired) {
+    throw new HttpError(403, "MFA_SETUP_REQUIRED", "Admins need a passkey or an Authenticator app. Set one up to continue.");
+  }
+  if (method === "POST" && path === "/api/me/recovery") return ok(await mfa.handleRecoveryRegenerate(env, user));
+  if (method === "POST" && path === "/api/me/password") return ok(await auth.handleChangePassword(request, env, user));
 
   // ---- admin: users
   if (method === "GET" && path === "/api/users") return ok(await auth.handleListUsers(env, user));
   if (method === "POST" && path === "/api/users/create") return ok(await auth.handleCreateUser(request, env, user));
   if (method === "POST" && path === "/api/users/update") return ok(await auth.handleUpdateUser(request, env, user));
   if (method === "POST" && path === "/api/users/reset") return ok(await auth.handleResetUser(request, env, user));
+  if (method === "POST" && path === "/api/users/reset-mfa") return ok(await mfa.handleResetMfa(request, env, user));
   if (method === "POST" && path === "/api/users/delete") return ok(await auth.handleDeleteUser(request, env, user));
 
   // ---- business data (every endpoint below reads or writes it)
@@ -150,4 +175,11 @@ export const _internal = {
   sanitizeMessage,
   DATA_PATH_RE,
   visibleDoc: data.visibleDoc,
+  hotp: mfa.hotp,
+  totpVerify: mfa.totpVerify,
+  base32: mfa.base32,
+  cborDecode: mfa.cborDecode,
+  derToRaw: mfa.derToRaw,
+  verifyRegistration: mfa.verifyRegistration,
+  verifyAssertion: mfa.verifyAssertion,
 };

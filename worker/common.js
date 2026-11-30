@@ -82,3 +82,44 @@ export async function readJsonBody(request, maxBytes) {
 }
 
 export const str = (v, max = 200) => String(v ?? "").trim().slice(0, max);
+
+// ------------------------------------------------------------ secrets at rest
+//
+// SECURITY: secrets the Worker must store (Authenticator keys, Gmail app
+// passwords) are encrypted with AES-GCM under DATA_KEY (a Worker secret, 32
+// random bytes, base64). The `context` string (e.g. "totp:amar") is bound in
+// as associated data, so a sealed value can't be moved to another user or use.
+
+let keyCache = { raw: null, key: null };
+async function dataKey(env) {
+  const raw = String(env.DATA_KEY || "").trim();
+  if (!raw) throw new HttpError(500, "CONFIG_ERROR", "Server is not configured: DATA_KEY is missing. The admin needs to add it (see the README).");
+  if (keyCache.raw === raw) return keyCache.key;
+  let bytes = null;
+  try {
+    bytes = b64ToBytes(raw);
+  } catch {
+    /* invalid base64 */
+  }
+  if (!bytes || bytes.length !== 32) throw new HttpError(500, "CONFIG_ERROR", "Server is not configured: DATA_KEY must be 32 random bytes in base64 (see the README).");
+  const key = await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt", "decrypt"]);
+  keyCache = { raw, key };
+  return key;
+}
+
+export async function sealSecret(env, bytes, context) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: enc.encode(context) }, await dataKey(env), bytes));
+  return `v1.${b64url(iv)}.${b64url(ct)}`;
+}
+
+export async function openSecret(env, sealed, context) {
+  const [v, iv, ct] = String(sealed || "").split(".");
+  if (v !== "v1" || !iv || !ct) throw new HttpError(500, "SECRET_UNREADABLE", "A stored secret can't be read.");
+  try {
+    return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64urlToBytes(iv), additionalData: enc.encode(context) }, await dataKey(env), b64urlToBytes(ct)));
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    throw new HttpError(500, "SECRET_UNREADABLE", "A stored secret can't be read (was DATA_KEY changed?).");
+  }
+}

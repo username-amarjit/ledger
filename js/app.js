@@ -1,9 +1,10 @@
 // Ledger UI. Adapted from the original single-file app; all persistence goes
 // through store.js and all template rendering through render.js.
 import * as M from "./model.js";
-import { createStore } from "./store.js";
+import { createStore, passkeysSupported } from "./store.js";
 import { renderTemplate, createPreview, printInvoice, downloadPdf, messageHtml } from "./render.js";
 import { STARTER_DESIGNS, DEFAULT_LAYOUT, premnathStarterTemplate, sampleInvoice } from "./layouts.js";
+import qrcode from "../vendor/qrcode-generator.esm.js";
 
 // SECURITY: refuse to run inside another site's frame (clickjacking).
 if (window.top !== window.self) {
@@ -147,7 +148,8 @@ async function loadPeople() {
 // ---------------------------------------------------------------- dialog
 
 let dialogResolve = null;
-function dialog({ title, bodyHtml = "", actions, wide = false }) {
+// onAction(value): optional; return false to keep the dialog open (e.g. a wrong code).
+function dialog({ title, bodyHtml = "", actions, wide = false, onAction = null }) {
   if (dialogResolve) dialogResolve(null);
   $("dialogTitle").textContent = title;
   $("dialogBody").innerHTML = bodyHtml;
@@ -162,7 +164,19 @@ function dialog({ title, bodyHtml = "", actions, wide = false }) {
       b.type = "button";
       b.className = `btn ${a.kind === "primary" ? "btn-primary" : a.kind === "text" ? "btn-text" : "btn-ghost"}`;
       b.textContent = a.label;
-      b.addEventListener("click", () => closeDialog(a.value));
+      b.addEventListener("click", async () => {
+        if (onAction && a.value != null) {
+          setBusy(b, true, "…");
+          let keep = false;
+          try {
+            keep = (await onAction(a.value)) === false;
+          } finally {
+            setBusy(b, false);
+          }
+          if (keep) return;
+        }
+        closeDialog(a.value);
+      });
       box.appendChild(b);
     }
     $("dialogOverlay").classList.remove("hidden");
@@ -267,6 +281,9 @@ function showState(html) {
 
 function showLogin(message) {
   $("authOverlay").classList.remove("hidden");
+  $("authForm").classList.remove("hidden");
+  $("codeForm").classList.add("hidden");
+  $("passkeySignInBtn").classList.toggle("hidden", !passkeysSupported());
   const msg = $("authMsg");
   if (message) {
     msg.textContent = message;
@@ -274,6 +291,32 @@ function showLogin(message) {
   } else msg.className = "auth-msg";
   $("authSub").textContent = ui.appEntered ? "Your session ended. Sign in again — your unsaved changes are still here." : "Sign in to your invoices.";
   setTimeout(() => ($("auth-username").value ? $("auth-password") : $("auth-username")).focus(), 0);
+}
+
+const signInError = (err) =>
+  ({
+    INVALID_CREDENTIALS: "Invalid username or password.",
+    RATE_LIMITED: "Too many attempts. Wait a minute and try again.",
+    OFFLINE: "You're offline or the server can't be reached.",
+  })[err.code] ||
+  err.message ||
+  "Sign-in failed.";
+
+// Signed in (fully): continue where the user was, or load the app.
+async function afterSignIn() {
+  $("auth-password").value = "";
+  $("auth-code").value = "";
+  $("authOverlay").classList.add("hidden");
+  if (ui.appEntered) {
+    if (ui.signedInAs && store.user.id !== ui.signedInAs) return window.location.reload(); // someone else: start clean
+    $("accountName").textContent = accountLabel();
+    setPill("synced");
+    toast("Signed in — you can save again.");
+    checkForChanges(true);
+    return;
+  }
+  if (store.mfa && store.mfa.setupRequired) return showMfaSetup();
+  await loadData();
 }
 
 $("authForm").addEventListener("submit", async (e) => {
@@ -290,28 +333,70 @@ $("authForm").addEventListener("submit", async (e) => {
   setBusy(btn, true, "Signing in…");
   msg.className = "auth-msg";
   try {
-    await store.login(username, password, $("auth-remember").checked);
-    $("auth-password").value = "";
-    $("authOverlay").classList.add("hidden");
-    if (ui.appEntered) {
-      if (ui.signedInAs && store.user.id !== ui.signedInAs) return window.location.reload(); // someone else: start clean
-      $("accountName").textContent = accountLabel();
-      setPill("synced");
-      toast("Signed in — you can save again.");
-      checkForChanges(true);
-    } else await loadData();
+    const out = await store.login(username, password, $("auth-remember").checked);
+    if (out && out.mfaRequired) return showCodeStep(out, $("auth-remember").checked);
+    await afterSignIn();
   } catch (err) {
-    const text = {
-      INVALID_CREDENTIALS: "Invalid username or password.",
-      RATE_LIMITED: "Too many attempts. Wait a minute and try again.",
-      OFFLINE: "You're offline or the server can't be reached.",
-    }[err.code] || err.message || "Sign-in failed.";
-    msg.textContent = text;
+    msg.textContent = signInError(err);
     msg.className = "auth-msg err";
   } finally {
     setBusy(btn, false);
   }
 });
+
+async function passkeySignIn(msgEl) {
+  try {
+    await store.loginWithPasskey($("auth-remember").checked);
+    await afterSignIn();
+  } catch (err) {
+    msgEl.textContent = signInError(err);
+    msgEl.className = "auth-msg err";
+  }
+}
+$("passkeySignInBtn").addEventListener("click", () => exclusive("passkey-login", () => passkeySignIn($("authMsg"))));
+
+// Second step after a correct password: Authenticator code, recovery code or passkey.
+let codeStep = null;
+function showCodeStep(step, remember) {
+  codeStep = { ...step, remember };
+  const m = step.methods || {};
+  $("authForm").classList.add("hidden");
+  $("codeForm").classList.remove("hidden");
+  $("codeMsg").className = "auth-msg";
+  $("codeSub").textContent = m.totp
+    ? "Enter the 6-digit code from your Authenticator app (or one of your recovery codes)."
+    : "Use your passkey to finish signing in (or enter one of your recovery codes).";
+  $("codeLabel").textContent = m.totp ? "Code" : "Recovery code";
+  $("codeField").classList.toggle("hidden", !m.totp && !m.recovery);
+  $("codeSubmitBtn").classList.toggle("hidden", !m.totp && !m.recovery);
+  $("codePasskeyBtn").classList.toggle("hidden", !m.passkey || !passkeysSupported());
+  $("codePasskeyBtn").textContent = m.totp ? "Use a passkey instead" : "Use my passkey";
+  setTimeout(() => (m.totp ? $("auth-code") : $("codePasskeyBtn")).focus(), 0);
+}
+$("codeForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const msg = $("codeMsg");
+  const code = $("auth-code").value.trim();
+  if (!code) {
+    msg.textContent = "Enter the code.";
+    msg.className = "auth-msg err";
+    return;
+  }
+  const btn = $("codeSubmitBtn");
+  setBusy(btn, true, "Checking…");
+  try {
+    await store.loginWithCode(codeStep.mfaToken, code, codeStep.remember);
+    await afterSignIn();
+  } catch (err) {
+    msg.textContent = signInError(err);
+    msg.className = "auth-msg err";
+    if (err.code === "MFA_EXPIRED") setTimeout(() => showLogin(err.message), 1500);
+  } finally {
+    setBusy(btn, false);
+  }
+});
+$("codePasskeyBtn").addEventListener("click", () => exclusive("passkey-login", () => passkeySignIn($("codeMsg"))));
+$("codeBackBtn").addEventListener("click", () => showLogin());
 
 store.on("auth", () => {
   setPill("auth", "Session expired");
@@ -337,6 +422,7 @@ async function boot() {
     if (e.code === "AUTH_REQUIRED") return showLogin();
     return showConnectionError(e);
   }
+  if (store.mfa && store.mfa.setupRequired) return showMfaSetup();
   await loadData();
 }
 
@@ -394,9 +480,17 @@ async function showInvite(token) {
     const btn = $("inviteAcceptBtn");
     setBusy(btn, true, "Setting up…");
     try {
-      await store.acceptInvite(token, pw, $("inv-remember").checked);
+      const remember = $("inv-remember").checked;
+      const out = await store.acceptInvite(token, pw, remember);
       clearInviteFromUrl();
-      await loadData();
+      if (out && out.mfaRequired) {
+        // A reset link changes the password, not the second factor.
+        showState(`<div class="section-title">Password saved</div><p class="section-hint">Finish signing in with your passkey or code.</p>`);
+        showLogin();
+        $("auth-username").value = store.user ? store.user.id : "";
+        return showCodeStep(out, remember);
+      }
+      await afterSignIn();
     } catch (err) {
       msg.textContent = err.message || "That didn't work. Ask the admin for a new link.";
       setBusy(btn, false);
@@ -420,6 +514,10 @@ async function loadData() {
     enterApp();
   } catch (e) {
     if (e.code === "AUTH_REQUIRED") return showLogin();
+    if (e.code === "MFA_SETUP_REQUIRED") {
+      await store.checkSession().catch(() => {});
+      return showMfaSetup();
+    }
     if (e.code === "INVALID_DATA") {
       showState(`<div class="section-title">A data file can't be read</div>
         <p class="section-hint">${esc(e.message)}</p>
@@ -430,6 +528,126 @@ async function loadData() {
     }
     showConnectionError(e);
   }
+}
+
+// ---------------------------------------------------------------- second factors
+
+// Admins must have a passkey or an Authenticator app before using Ledger.
+function showMfaSetup() {
+  const pk = passkeysSupported();
+  showState(`<div class="section-title">Protect your admin account</div>
+    <p class="section-hint">As an admin you can see and change everything, so Ledger needs a second way to confirm it's you. Choose one (you can add the other later in Settings):</p>
+    <div class="btn-row">
+      ${pk ? '<button class="btn btn-primary" id="setupPasskeyBtn" type="button">Add a passkey on this device</button>' : ""}
+      <button class="btn ${pk ? "btn-ghost" : "btn-primary"}" id="setupTotpBtn" type="button">Use an Authenticator app</button>
+      <button class="btn btn-text" id="setupLogoutBtn" type="button">Log out</button>
+    </div>
+    <p class="section-hint" style="margin-top:14px;">A passkey uses this device's fingerprint, face or screen lock. An Authenticator app (Google Authenticator or similar) shows a 6-digit code on your phone.</p>
+    <div class="inline-msg" id="setupMfaMsg" role="alert"></div>`);
+  const done = async (out) => {
+    if (out && out.recoveryCodes) await showRecoveryCodes(out.recoveryCodes);
+    await loadData();
+  };
+  const fail = (e) => {
+    $("setupMfaMsg").className = "inline-msg err";
+    $("setupMfaMsg").textContent = e.message;
+  };
+  if (pk) $("setupPasskeyBtn").addEventListener("click", () => exclusive("mfa-setup", () => addPasskeyFlow().then(done, fail)));
+  $("setupTotpBtn").addEventListener("click", () => exclusive("mfa-setup", () => setupTotpFlow().then((out) => out && done(out), fail)));
+  $("setupLogoutBtn").addEventListener("click", async () => {
+    await store.logout();
+    window.location.reload();
+  });
+}
+
+function defaultPasskeyName() {
+  const ua = navigator.userAgent || "";
+  const os = /Android/.test(ua) ? "Android" : /iPhone|iPad/.test(ua) ? "iPhone/iPad" : /Mac/.test(ua) ? "Mac" : /Windows/.test(ua) ? "Windows" : "This device";
+  return `${os} passkey`;
+}
+
+async function addPasskeyFlow() {
+  const name = (await promptText("Name this passkey", "So you can tell your passkeys apart later.", defaultPasskeyName())) ?? null;
+  if (name === null) return null;
+  const out = await store.addPasskey(name || defaultPasskeyName());
+  toast("Passkey added");
+  return out;
+}
+
+async function promptText(title, hint, value = "") {
+  const v = await dialog({
+    title,
+    bodyHtml: `<p class="section-hint">${esc(hint)}</p><div class="field"><input type="text" id="promptInput" value="${esc(value)}" maxlength="60" aria-label="${esc(title)}"></div>`,
+    actions: [{ label: "Cancel", value: null }, { label: "Continue", kind: "primary", value: "ok" }],
+  });
+  return v === "ok" ? $("promptInput").value.trim() : null;
+}
+
+const groupKey = (s) => s.replace(/(.{4})/g, "$1 ").trim();
+
+// Authenticator setup: QR code (or key), then a code to confirm it works.
+async function setupTotpFlow() {
+  const t = await store.startTotp();
+  const qr = qrcode(0, "M");
+  qr.addData(t.uri);
+  qr.make();
+  let result = null;
+  const v = await dialog({
+    title: "Set up an Authenticator app",
+    bodyHtml: `<ol class="steps">
+        <li>Open <b>Google Authenticator</b> (or any authenticator app) and add a code: <b>+</b> → <b>Scan a QR code</b>.</li>
+        <li>Scan this code. On the phone with the app? <a href="${esc(t.uri)}">Open it in the app</a> instead.</li>
+        <li>Type the 6-digit code the app shows for Ledger.</li>
+      </ol>
+      <div class="qr-box">${qr.createSvgTag({ cellSize: 4, margin: 4, scalable: true, alt: "QR code for your Authenticator app" })}</div>
+      <p class="section-hint">Can't scan? Enter this key in the app: <code class="secret-key">${esc(groupKey(t.secret))}</code></p>
+      <div class="field"><label for="totpCode">6-digit code</label><input type="text" id="totpCode" inputmode="numeric" autocomplete="one-time-code" maxlength="7"></div>
+      <div class="inline-msg" id="totpMsg" role="alert"></div>`,
+    actions: [{ label: "Cancel", value: null }, { label: "Confirm", kind: "primary", value: "confirm" }],
+    onAction: async () => {
+      try {
+        result = await store.confirmTotp($("totpCode").value.replace(/\s/g, ""));
+        return true;
+      } catch (e) {
+        $("totpMsg").className = "inline-msg err";
+        $("totpMsg").textContent = e.message;
+        return false;
+      }
+    },
+  });
+  if (v !== "confirm" || !result) return null;
+  toast("Authenticator app set up");
+  return result;
+}
+
+async function showRecoveryCodes(codes) {
+  const text = `Ledger recovery codes for ${store.user ? store.user.id : ""}\nEach code works once.\n\n${codes.join("\n")}\n`;
+  const p = dialog({
+    title: "Save your recovery codes",
+    bodyHtml: `<p>If you lose your phone or passkeys, each of these codes lets you sign in <b>once</b> (with your password). Keep them somewhere safe, like a password manager or a printout. They won't be shown again.</p>
+      <pre class="codes">${codes.map(esc).join("\n")}</pre>
+      <div class="btn-row"><button class="btn btn-ghost" id="copyCodesBtn" type="button">Copy</button><button class="btn btn-ghost" id="downloadCodesBtn" type="button">Download .txt</button></div>`,
+    actions: [{ label: "I've saved them", kind: "primary", value: true }],
+  });
+  $("copyCodesBtn").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("Codes copied");
+    } catch {
+      toast("Select the codes and copy them");
+    }
+  });
+  $("downloadCodesBtn").addEventListener("click", () => {
+    const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "ledger-recovery-codes.txt";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  });
+  await p;
 }
 
 function showSetup() {
@@ -1798,8 +2016,86 @@ function renderSettings() {
   $("passwordBlock").classList.toggle("hidden", store.bootstrap);
   $("passwordManaged").classList.toggle("hidden", !store.bootstrap);
   $("usersCard").classList.toggle("hidden", !store.isAdmin());
+  renderSecurity();
   if (store.isAdmin()) renderUserList();
 }
+
+function renderSecurity() {
+  const m = store.mfa || { passkeys: [], totp: false, recoveryLeft: 0 };
+  const has = m.passkeys.length > 0 || m.totp;
+  $("securityHint").textContent = store.isAdmin()
+    ? "Admins must keep at least one passkey or Authenticator app."
+    : has
+      ? "Signing in with a password also asks for your passkey or Authenticator code."
+      : "Optional: add a passkey or an Authenticator app so a password alone isn't enough to sign in.";
+  $("passkeyList").innerHTML = m.passkeys.length
+    ? m.passkeys
+        .map((p) => `<div class="list-row"><div><div class="list-title">${esc(p.name)}${p.synced ? ' <span class="badge">synced</span>' : ""}</div>
+          <div class="list-meta">Added ${esc(fmtWhen(p.createdAt))} · ${p.lastUsedAt ? `last used ${esc(fmtWhen(p.lastUsedAt))}` : "not used yet"}</div></div>
+          <div class="list-actions"><button class="icon-btn danger" data-act="remove-passkey" data-id="${esc(p.id)}" type="button">Remove</button></div></div>`)
+        .join("")
+    : '<p class="section-hint">No passkeys yet.</p>';
+  $("addPasskeyBtn").classList.toggle("hidden", !passkeysSupported());
+  $("totpStatus").textContent = m.totp ? "On: signing in with your password asks for a code from the app." : "Off.";
+  $("totpBtn").textContent = m.totp ? "Remove the Authenticator app" : "Set up an Authenticator app";
+  $("recoveryStatus").textContent = has ? `${m.recoveryLeft} unused recovery code${m.recoveryLeft === 1 ? "" : "s"} left. Each works once if you lose your phone or passkeys.` : "You get recovery codes when you add a passkey or Authenticator app.";
+  $("recoveryBtn").classList.toggle("hidden", !has);
+}
+
+$("passkeyList").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-act='remove-passkey']");
+  if (!btn) return;
+  exclusive("passkey-remove", async () => {
+    if (!(await confirmDialog("Remove this passkey?", "You won't be able to sign in with it any more. Also remove it from your phone's or computer's password manager if you no longer need it.", "Remove"))) return;
+    try {
+      await store.removePasskey(btn.dataset.id);
+      renderSecurity();
+      toast("Passkey removed");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+});
+$("addPasskeyBtn").addEventListener("click", () =>
+  exclusive("passkey-add", async () => {
+    try {
+      const out = await addPasskeyFlow();
+      if (out && out.recoveryCodes) await showRecoveryCodes(out.recoveryCodes);
+      renderSecurity();
+    } catch (e) {
+      toast(e.message);
+    }
+  }),
+);
+$("totpBtn").addEventListener("click", () =>
+  exclusive("totp", async () => {
+    try {
+      if (store.mfa && store.mfa.totp) {
+        if (!(await confirmDialog("Remove the Authenticator app?", "Signing in will no longer ask for its codes.", "Remove"))) return;
+        await store.removeTotp();
+        toast("Authenticator app removed");
+      } else {
+        const out = await setupTotpFlow();
+        if (out && out.recoveryCodes) await showRecoveryCodes(out.recoveryCodes);
+      }
+      renderSecurity();
+    } catch (e) {
+      toast(e.message);
+    }
+  }),
+);
+$("recoveryBtn").addEventListener("click", () =>
+  exclusive("recovery", async () => {
+    if (!(await confirmDialog("Make new recovery codes?", "Your old recovery codes stop working.", "Make new codes"))) return;
+    try {
+      const out = await store.newRecoveryCodes();
+      await showRecoveryCodes(out.recoveryCodes);
+      renderSecurity();
+    } catch (e) {
+      toast(e.message);
+    }
+  }),
+);
 
 $("changePasswordBtn").addEventListener("click", () =>
   exclusive("password", async () => {
@@ -1864,7 +2160,10 @@ function renderUserList() {
     const status = u.status === "invited" ? `<span class="badge">invite not used yet</span>` : u.status === "disabled" ? `<span class="badge danger">disabled</span>` : "";
     const role = u.bootstrap ? "Emergency admin (USERS secret)" : u.role === "admin" ? "Admin" : "User";
     const last = u.lastLoginAt ? `last signed in ${esc(fmtWhen(u.lastLoginAt))}` : "never signed in";
+    const factors = [u.mfa.passkeys ? `${u.mfa.passkeys} passkey${u.mfa.passkeys === 1 ? "" : "s"}` : "", u.mfa.totp ? "Authenticator" : ""].filter(Boolean).join(" + ");
+    const second = factors ? ` · 2-step: ${esc(factors)}` : u.role === "admin" ? " · 2-step: not set up yet" : "";
     const acts = [];
+    if (u.id !== me && factors) acts.push(["reset-mfa", "Reset 2-step"]);
     if (!u.bootstrap) {
       acts.push(["link", u.status === "invited" ? "New invite link" : "Password reset link"]);
       if (u.id !== me) {
@@ -1875,7 +2174,7 @@ function renderUserList() {
     }
     return `<div class="list-row"><div><div class="list-title">${esc(u.name)} <span class="muted">${esc(u.id)}</span>${u.id === me ? ' <span class="badge">you</span>' : ""} ${status}</div>
       <div class="list-sub">${esc(role)}${u.email ? ` · ${esc(u.email)}` : ""}</div>
-      <div class="list-meta">${last}</div></div>
+      <div class="list-meta">${last}${second}</div></div>
       <div class="list-actions">${acts.map(([a, label, danger]) => `<button class="icon-btn${danger ? " danger" : ""}" data-act="${a}" data-id="${esc(u.id)}" type="button">${label}</button>`).join("")}</div></div>`;
   });
   $("userList").innerHTML = rows.join("") || '<div class="empty-state">No one yet.</div>';
@@ -1902,6 +2201,10 @@ $("userList").addEventListener("click", (e) => {
         await store.updateUser({ id: u.id, status: "disabled" });
       } else if (act === "enable") {
         await store.updateUser({ id: u.id, status: "active" });
+      } else if (act === "reset-mfa") {
+        if (!(await confirmDialog(`Reset ${u.name}'s 2-step sign-in?`, `Their passkeys, Authenticator app and recovery codes are removed and they're signed out everywhere. Use this if they lost their phone.${u.role === "admin" ? " As an admin they'll have to set one up again when they next sign in." : ""}`, "Reset"))) return;
+        await store.resetUserMfa(u.id);
+        toast(`${u.name} can sign in with their password again`);
       } else if (act === "remove") {
         if (!(await confirmDialog(`Remove ${u.name}?`, `${u.name} can no longer sign in. Everything they created stays in Ledger (you can still see it and share it with others).`, "Remove"))) return;
         await store.deleteUser(u.id);

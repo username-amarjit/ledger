@@ -43,7 +43,23 @@
     </div>
     <label class="checkbox-row" for="auth-remember"><input type="checkbox" id="auth-remember"> Keep me signed in on this device (30 days)</label>
     <button class="auth-btn" id="authSubmitBtn" type="submit" style="margin-top:14px;">Sign in</button>
+    <button class="auth-alt hidden" id="passkeySignInBtn" type="button">Sign in with a passkey</button>
     <div class="auth-msg" id="authMsg" role="alert"></div>
+  </form>
+  <form class="auth-card hidden" id="codeForm" novalidate>
+    <div class="auth-brand">
+      <div class="brand-mark">L</div>
+      <div class="auth-title">Ledger</div>
+    </div>
+    <div class="auth-sub" id="codeSub">One more step.</div>
+    <div class="auth-field" id="codeField">
+      <label for="auth-code" id="codeLabel">Code</label>
+      <input type="text" id="auth-code" inputmode="numeric" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="11">
+    </div>
+    <button class="auth-btn" id="codeSubmitBtn" type="submit">Continue</button>
+    <button class="auth-alt hidden" id="codePasskeyBtn" type="button">Use a passkey instead</button>
+    <button class="auth-alt" id="codeBackBtn" type="button">Back</button>
+    <div class="auth-msg" id="codeMsg" role="alert"></div>
   </form>
 </div>
 
@@ -358,6 +374,21 @@
       <div class="btn-row">
         <button class="btn btn-ghost" id="signOutAllBtn" type="button">Sign out on all devices</button>
       </div>
+    </div>
+
+    <div class="card" id="securityCard">
+      <div class="section-title">Sign-in security</div>
+      <p class="section-hint" id="securityHint"></p>
+      <div class="sub-title">Passkeys</div>
+      <p class="section-hint">Sign in with your phone's or laptop's fingerprint, face or screen lock instead of a password. Saved in Google Password Manager, iCloud Keychain or Windows Hello.</p>
+      <div id="passkeyList"></div>
+      <div class="btn-row"><button class="btn btn-ghost" id="addPasskeyBtn" type="button">Add a passkey on this device</button></div>
+      <div class="sub-title">Authenticator app</div>
+      <p class="section-hint" id="totpStatus"></p>
+      <div class="btn-row"><button class="btn btn-ghost" id="totpBtn" type="button">Set up an Authenticator app</button></div>
+      <div class="sub-title">Recovery codes</div>
+      <p class="section-hint" id="recoveryStatus"></p>
+      <div class="btn-row"><button class="btn btn-ghost" id="recoveryBtn" type="button">Make new recovery codes</button></div>
     </div>
 
     <div class="card hidden" id="usersCard">

@@ -286,3 +286,13 @@ input[readonly]{background:var(--shell);}
 .link-box{display:flex;gap:8px;margin:12px 0;}
 .link-box input{flex:1;min-width:0;font-size:12.5px;}
 @media(max-width:620px){.tab{padding:9px 8px;font-size:12.5px;}}
+
+/* Sign-in security */
+.auth-alt{width:100%;background:transparent;border:1px solid var(--line-strong);color:var(--ink);border-radius:5px;padding:10px;font-size:13.5px;font-weight:600;margin-top:8px;}
+.auth-alt:hover{background:var(--shell-2);}
+.sub-title{font-size:13px;font-weight:700;color:var(--ink);margin:18px 0 4px;}
+.steps{font-size:13px;color:var(--ink-soft);padding-left:20px;margin:0 0 10px;line-height:1.55;}
+.qr-box{width:210px;max-width:70%;margin:8px auto 12px;border:1px solid var(--line);padding:6px;background:#fff;}
+.qr-box svg{display:block;width:100%;height:auto;}
+.secret-key{font-size:12.5px;letter-spacing:0.04em;word-break:break-all;}
+.codes{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;line-height:1.8;background:var(--shell);border:1px solid var(--line);border-radius:5px;padding:10px 14px;columns:2;margin:10px 0;}

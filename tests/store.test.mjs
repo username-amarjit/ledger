@@ -26,6 +26,7 @@ async function setup() {
   const env = {
     GITHUB_TOKEN: gh.token, GITHUB_OWNER: gh.owner, GITHUB_REPO: gh.repo, GITHUB_BRANCH: "main", GITHUB_API: MOCK_GITHUB_BASE,
     ALLOWED_ORIGINS: "https://app.test",
+    REQUIRE_ADMIN_MFA: "false",
     USERS: JSON.stringify({ amar: { name: "Amar", hash: await makeHash("amar passphrase 1") }, priya: { name: "Priya", hash: await makeHash("priya passphrase 1") } }),
     SESSIONS: createMemoryKV(),
   };

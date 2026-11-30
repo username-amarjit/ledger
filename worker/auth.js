@@ -112,6 +112,15 @@ async function putUser(env, user) {
     await requireKV(env).put(`user:${user.id}`, JSON.stringify(rec));
   }
 }
+export { putUser };
+
+export const hasMfa = (user) => !!(user && user.mfa && ((user.mfa.passkeys || []).length || user.mfa.totp));
+
+// SECURITY: admins must have a passkey or an Authenticator app. Until they
+// add one, their session can only be used to set one up.
+export function mfaSetupRequired(env, user) {
+  return String(env.REQUIRE_ADMIN_MFA || "true") !== "false" && user.role === "admin" && !hasMfa(user);
+}
 
 async function userIndex(env) {
   const ids = await requireKV(env).get("users:index", "json");
@@ -130,7 +139,7 @@ export async function allUsers(env) {
 
 export const publicUser = (u) => ({ id: u.id, name: u.name, email: u.email || "", role: u.role });
 
-function adminView(u) {
+export function adminView(u) {
   return {
     ...publicUser(u),
     status: u.status,
@@ -190,7 +199,7 @@ export async function authenticate(request, env) {
     await kv.delete(key);
     throw new HttpError(401, "AUTH_REQUIRED", "Your session is no longer valid. Please sign in again.");
   }
-  return { user, key, session: sess };
+  return { user, key, session: sess, setupRequired: mfaSetupRequired(env, user) };
 }
 
 export function requireAdmin(user) {
@@ -225,6 +234,13 @@ export async function handleLogin(request, env) {
   const ok = await verifyPassword(password, user ? user.hash : null);
   if (!user || !ok) throw new HttpError(401, "INVALID_CREDENTIALS", "Invalid username or password.");
   if (user.status !== "active") throw new HttpError(403, "ACCOUNT_DISABLED", "This account is disabled. Ask the admin.");
+  if (hasMfa(user)) {
+    // Password was right; a second step is still needed (see mfa.js).
+    const mfaToken = randomToken();
+    await requireKV(env).put(`mfa:${b64url(await sha256(mfaToken))}`, JSON.stringify({ u: user.id, remember, attempts: 0 }), { expirationTtl: 300 });
+    const m = user.mfa;
+    return { mfaRequired: true, mfaToken, methods: { totp: !!m.totp, passkey: (m.passkeys || []).length > 0, recovery: (m.recovery || []).length > 0 } };
+  }
   await recordLogin(env, user);
   return createSession(env, user, remember);
 }
@@ -267,6 +283,13 @@ export async function handleInviteAccept(request, env) {
   await requireKV(env).delete(key);
   const next = { ...user, hash: await hashPassword(body.password), status: "active", epoch: (user.epoch || 0) + 1, updatedAt: new Date().toISOString(), lastLoginAt: new Date().toISOString() };
   await putUser(env, next);
+  if (hasMfa(next)) {
+    // SECURITY: a reset link replaces the password, not the second factor.
+    const mfaToken = randomToken();
+    await requireKV(env).put(`mfa:${b64url(await sha256(mfaToken))}`, JSON.stringify({ u: next.id, remember: body.remember === true, attempts: 0 }), { expirationTtl: 300 });
+    const m = next.mfa;
+    return { mfaRequired: true, mfaToken, methods: { totp: !!m.totp, passkey: (m.passkeys || []).length > 0, recovery: (m.recovery || []).length > 0 } };
+  }
   return createSession(env, next, body.remember === true);
 }
 
@@ -317,7 +340,7 @@ export async function handleCreateUser(request, env, admin) {
   return { user: adminView(user), invite: await createInvite(env, user) };
 }
 
-async function targetUser(env, admin, id, { allowBootstrap = false, allowSelf = false } = {}) {
+export async function targetUser(env, admin, id, { allowBootstrap = false, allowSelf = false } = {}) {
   const user = await getUser(env, str(id, 64).toLowerCase());
   if (!user) throw new HttpError(404, "NOT_FOUND", "No such user.");
   if (user.bootstrap && !allowBootstrap) throw new HttpError(400, "MANAGED_BY_SECRET", `${user.name} is an emergency admin from the USERS secret; change them there.`);

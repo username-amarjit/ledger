@@ -115,8 +115,18 @@ export function createStore({ apiBase, fetchImpl = (...a) => globalThis.fetch(..
     writeSession({ token: out.token, user: out.user, expiresAt: out.expiresAt }, remember);
     return checkSession();
   }
+  // Returns the user, or {mfaRequired, mfaToken, methods} when a second step is needed.
   async function login(username, password, remember) {
-    return startSession(await request("POST", "/api/login", { body: { username, password, remember: !!remember }, auth: false }), remember);
+    const out = await request("POST", "/api/login", { body: { username, password, remember: !!remember }, auth: false });
+    return out.mfaRequired ? out : startSession(out, remember);
+  }
+  async function loginWithCode(mfaToken, code, remember) {
+    return startSession(await request("POST", "/api/login/code", { body: { mfaToken, code }, auth: false }), remember);
+  }
+  async function loginWithPasskey(remember) {
+    const opts = await request("POST", "/api/passkey/options", { body: {}, auth: false });
+    const cred = await webauthn("get", opts.publicKey);
+    return startSession(await request("POST", "/api/passkey/login", { body: { challengeId: opts.challengeId, credential: cred, remember: !!remember }, auth: false }), remember);
   }
   async function logout() {
     const had = session;
@@ -133,13 +143,31 @@ export function createStore({ apiBase, fetchImpl = (...a) => globalThis.fetch(..
     if (!session) throw new M.LedgerError("AUTH_REQUIRED", "Sign in required.");
     const out = await request("GET", "/api/session");
     if ((out.api || 1) < API_VERSION) throw new M.LedgerError("SERVER_OUTDATED", "The Ledger server (Cloudflare Worker) is older than this app. Ask the admin to run `npx wrangler deploy` in the worker folder.");
-    session = { ...session, user: out.user, expiresAt: out.expiresAt, legacyOwner: out.legacyOwner, bootstrap: !!out.bootstrap };
+    session = { ...session, user: out.user, expiresAt: out.expiresAt, legacyOwner: out.legacyOwner, bootstrap: !!out.bootstrap, mfa: out.mfa || null };
     return out.user;
   }
   const inspectInvite = (token) => request("POST", "/api/invite/inspect", { body: { token }, auth: false });
   async function acceptInvite(token, password, remember) {
-    return startSession(await request("POST", "/api/invite/accept", { body: { token, password, remember: !!remember }, auth: false }), remember);
+    const out = await request("POST", "/api/invite/accept", { body: { token, password, remember: !!remember }, auth: false });
+    return out.mfaRequired ? out : startSession(out, remember);
   }
+
+  // ---- your own second factors
+  const setMfa = (out) => {
+    if (session && out && out.mfa) session = { ...session, mfa: { ...(session.mfa || {}), ...out.mfa, setupRequired: false } };
+    return out;
+  };
+  async function addPasskey(name) {
+    const opts = await request("POST", "/api/me/passkeys/options", { body: {} });
+    const cred = await webauthn("create", opts.publicKey);
+    return setMfa(await request("POST", "/api/me/passkeys/register", { body: { challengeId: opts.challengeId, credential: cred, name } }));
+  }
+  const removePasskey = async (id) => setMfa(await request("POST", "/api/me/passkeys/remove", { body: { id } }));
+  const startTotp = () => request("POST", "/api/me/totp/setup", { body: {} });
+  const confirmTotp = async (code) => setMfa(await request("POST", "/api/me/totp/confirm", { body: { code } }));
+  const removeTotp = async () => setMfa(await request("POST", "/api/me/totp/remove", { body: {} }));
+  const newRecoveryCodes = async () => setMfa(await request("POST", "/api/me/recovery", { body: {} }));
+  const resetUserMfa = (id) => request("POST", "/api/users/reset-mfa", { body: { id } });
   async function changePassword(current, password) {
     const out = await request("POST", "/api/me/password", { body: { current, password, remember: !!(session && session.remember) } });
     return startSession(out, session && session.remember);
@@ -422,12 +450,24 @@ export function createStore({ apiBase, fetchImpl = (...a) => globalThis.fetch(..
     get bootstrap() {
       return !!(session && session.bootstrap);
     },
+    get mfa() {
+      return (session && session.mfa) || null;
+    },
     hasSession: () => !!session,
     login,
+    loginWithCode,
+    loginWithPasskey,
     logout,
     checkSession,
     inspectInvite,
     acceptInvite,
+    addPasskey,
+    removePasskey,
+    startTotp,
+    confirmTotp,
+    removeTotp,
+    newRecoveryCodes,
+    resetUserMfa,
     changePassword,
     signOutEverywhere,
     listUsers,
@@ -466,6 +506,53 @@ export function createStore({ apiBase, fetchImpl = (...a) => globalThis.fetch(..
     share,
     setupRepository,
   };
+}
+
+// ---------------------------------------------------------------- passkeys (browser side)
+// The Worker sends WebAuthn options with base64url strings; the browser API
+// wants binary. The response goes back as base64url for the Worker to verify.
+
+const toBuf = (s) => {
+  const b64 = String(s).replace(/-/g, "+").replace(/_/g, "/");
+  const bin = atob(b64 + "===".slice((b64.length + 3) % 4));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out.buffer;
+};
+const toB64url = (buf) => {
+  const bytes = new Uint8Array(buf);
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
+
+export const passkeysSupported = () => typeof globalThis.PublicKeyCredential === "function" && !!(globalThis.navigator && navigator.credentials);
+
+async function webauthn(kind, pk) {
+  if (!passkeysSupported()) throw new M.LedgerError("PASSKEY_UNSUPPORTED", "This browser doesn't support passkeys.");
+  const publicKey = { ...pk, challenge: toBuf(pk.challenge) };
+  if (pk.user) publicKey.user = { ...pk.user, id: toBuf(pk.user.id) };
+  for (const key of ["excludeCredentials", "allowCredentials"]) if (pk[key]) publicKey[key] = pk[key].map((c) => ({ ...c, id: toBuf(c.id) }));
+  let cred;
+  try {
+    cred = kind === "create" ? await navigator.credentials.create({ publicKey }) : await navigator.credentials.get({ publicKey });
+  } catch (e) {
+    if (e && (e.name === "NotAllowedError" || e.name === "AbortError")) throw new M.LedgerError("PASSKEY_CANCELLED", "The passkey request was cancelled or timed out.");
+    if (e && e.name === "InvalidStateError") throw new M.LedgerError("PASSKEY_EXISTS", "This device already has a passkey for your Ledger account.");
+    throw new M.LedgerError("PASSKEY_FAILED", `The passkey didn't work: ${e && e.message ? e.message : e}`);
+  }
+  if (!cred) throw new M.LedgerError("PASSKEY_CANCELLED", "The passkey request was cancelled.");
+  const r = cred.response;
+  const response = { clientDataJSON: toB64url(r.clientDataJSON) };
+  if (kind === "create") {
+    response.attestationObject = toB64url(r.attestationObject);
+    response.transports = typeof r.getTransports === "function" ? r.getTransports() : [];
+  } else {
+    response.authenticatorData = toB64url(r.authenticatorData);
+    response.signature = toB64url(r.signature);
+    response.userHandle = r.userHandle ? toB64url(r.userHandle) : "";
+  }
+  return { id: cred.id, rawId: toB64url(cred.rawId), type: cred.type, response };
 }
 
 function defaultStorage() {

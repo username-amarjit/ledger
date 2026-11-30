@@ -170,7 +170,7 @@ test("migrated data loads in the app and can be edited and saved", async (t) => 
   const key = await webcrypto.subtle.importKey("raw", new TextEncoder().encode("amar passphrase 1"), "PBKDF2", false, ["deriveBits"]);
   const bits = new Uint8Array(await webcrypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 1000 }, key, 256));
   const env = {
-    GITHUB_TOKEN: gh.token, GITHUB_OWNER: gh.owner, GITHUB_REPO: gh.repo, GITHUB_API: MOCK_GITHUB_BASE, ALLOWED_ORIGINS: "https://app.test", SESSIONS: createMemoryKV(),
+    GITHUB_TOKEN: gh.token, GITHUB_OWNER: gh.owner, GITHUB_REPO: gh.repo, GITHUB_API: MOCK_GITHUB_BASE, ALLOWED_ORIGINS: "https://app.test", SESSIONS: createMemoryKV(), REQUIRE_ADMIN_MFA: "false",
     USERS: JSON.stringify({ amar: { name: "Amar", hash: `pbkdf2-sha256$1000$${Buffer.from(salt).toString("base64")}$${Buffer.from(bits).toString("base64")}` } }),
   };
   const mem = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, v), removeItem: (k) => m.delete(k) }; };

@@ -14,7 +14,7 @@ async function makeHash(password, iterations = 1000) {
   return `pbkdf2-sha256$${iterations}$${Buffer.from(salt).toString("base64")}$${Buffer.from(bits).toString("base64")}`;
 }
 
-async function setup({ mock = {}, loginLimit = 100 } = {}) {
+async function setup({ mock = {}, loginLimit = 100, requireAdminMfa = false } = {}) {
   const gh = createMockGitHub(mock);
   const restore = installMockFetch(gh);
   const users = { amar: { name: "Amar", email: "amar@example.com", hash: await makeHash(ADMIN_PW) } };
@@ -28,6 +28,8 @@ async function setup({ mock = {}, loginLimit = 100 } = {}) {
     USERS: JSON.stringify(users),
     SESSIONS: createMemoryKV(),
     LOGIN_LIMITER: createMemoryRateLimiter(loginLimit),
+    REQUIRE_ADMIN_MFA: requireAdminMfa ? "true" : "false",
+    DATA_KEY: Buffer.from(webcrypto.getRandomValues(new Uint8Array(32))).toString("base64"),
   };
   const call = async (method, path, { body, token, headers = {}, origin = ORIGIN } = {}) => {
     const h = { ...headers };
