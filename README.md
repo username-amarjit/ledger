@@ -76,13 +76,13 @@ The token lets the Worker read and write **only** the data repository.
 
 ### 3. Deploy the Worker (Cloudflare)
 
-In a terminal, from this folder:
+In a terminal, go into the `worker` folder and run **every command in this step from there**. Wrangler reads `wrangler.toml` from the current folder; anywhere else, `secret put` and `deploy` fail with *"Required Worker name missing"*.
 
 ```bash
 cd worker
 npx wrangler login                          # opens the browser to authorise Wrangler
 npx wrangler kv namespace create SESSIONS   # prints an id = "…"; copy it
-cp wrangler.toml.example wrangler.toml      # Windows: copy wrangler.toml.example wrangler.toml
+cp wrangler.toml.example wrangler.toml      # Windows: copy wrangler.toml.example wrangler.toml (copy, don't rename)
 ```
 
 Edit `worker/wrangler.toml`:
@@ -94,7 +94,7 @@ Edit `worker/wrangler.toml`:
 | `ALLOWED_ORIGINS` | `https://YOUR-GITHUB-USERNAME.github.io` (no path, no trailing slash) |
 | `[[kv_namespaces]] id` | the id printed above |
 
-Then store the secrets (you'll be prompted to paste each value) and deploy:
+Then store the secrets and deploy. Each `secret put` asks *"Enter a secret value"*: paste the value (it isn't shown) and press Enter. The first time, Wrangler says there's no Worker called "ledger-api" yet and offers to create it. Answer **Y**.
 
 ```bash
 npx wrangler secret put GITHUB_TOKEN        # paste the token from step 2
@@ -374,6 +374,7 @@ Cost: **₹0**.
 
 | Symptom | Fix |
 |---|---|
+| Wrangler: "Required Worker name missing" | Run the command inside the `worker` folder, where `wrangler.toml` is. |
 | "Ledger isn't configured yet" | Set the `LEDGER_API_URL` variable in the app repository and re-run the Pages workflow. |
 | Sign-in shows "Can't reach the Ledger server" | Check the Worker URL (`…/api/health`), and that `ALLOWED_ORIGINS` is exactly `https://YOUR-GITHUB-USERNAME.github.io`. Redeploy the Worker after editing `wrangler.toml`. |
 | "Too many sign-in attempts" | Wait a minute. |
