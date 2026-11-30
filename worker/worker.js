@@ -14,14 +14,17 @@
 //   vars:    GITHUB_OWNER, GITHUB_REPO, GITHUB_BRANCH, ALLOWED_ORIGINS,
 //            SESSION_TTL_HOURS, REMEMBER_TTL_DAYS, LEGACY_OWNER (optional),
 //            REQUIRE_ADMIN_MFA ("true" unless set to "false"),
+//            EMAIL_DAILY_LIMIT (per person, default 100),
 //            GITHUB_API (tests only)
 //   KV:      SESSIONS (sessions, users, invites, sign-in challenges)
 //   rate limiters (optional but recommended): LOGIN_LIMITER, API_LIMITER
 import { HttpError, b64url, utf8ToBase64, readJsonBody, rateLimit, requireKV } from "./common.js";
 import { DATA_PATH_RE, sanitizeMessage, assertPrivateRepo } from "./github.js";
+import { buildMessage } from "./mail.js";
 import * as auth from "./auth.js";
 import * as data from "./data.js";
 import * as mfa from "./mfa.js";
+import * as send from "./send.js";
 
 export const API_VERSION = 2;
 
@@ -132,13 +135,24 @@ async function route(request, env) {
   if (method === "POST" && path === "/api/users/delete") return ok(await auth.handleDeleteUser(request, env, user));
 
   // ---- business data (every endpoint below reads or writes it)
-  if (!["/api/files", "/api/doc", "/api/op", "/api/next-number"].includes(path)) throw new HttpError(404, "NOT_FOUND", "Unknown endpoint.");
+  const DATA_ROUTES = ["/api/files", "/api/doc", "/api/op", "/api/next-number", "/api/connections/secret", "/api/connections/test", "/api/send/email", "/api/send/log"];
+  if (!DATA_ROUTES.includes(path)) throw new HttpError(404, "NOT_FOUND", "Unknown endpoint.");
   await assertPrivateRepo(env);
   if (method === "GET" && path === "/api/files") return ok(await data.handleFiles(env));
   if (method === "GET" && path === "/api/doc") return ok(await data.handleDoc(env, user, url));
   if (method === "POST" && path === "/api/op") return ok(await data.handleOp(env, user, await readJsonBody(request, MAX_OP_BYTES)));
   if (method === "POST" && path === "/api/next-number") return ok(await data.handleNextNumber(env, user, await readJsonBody(request, 4096)));
+  if (method === "POST" && path === "/api/connections/secret") return ok(await send.handleConnectionSecret(request, env, user));
+  if (method === "POST" && path === "/api/connections/test") return ok(await send.handleTestEmail(request, env, user, await smtpConnect(env)));
+  if (method === "POST" && path === "/api/send/email") return ok(await send.handleSendEmail(request, env, user, await smtpConnect(env)));
+  if (method === "POST" && path === "/api/send/log") return ok(await send.handleSendLog(request, env, user));
   throw new HttpError(405, "NOT_ALLOWED", "Method not allowed.");
+}
+
+// Outbound TCP for SMTP. Tests and the local dev server pass a stand-in.
+async function smtpConnect(env) {
+  if (typeof env.SMTP_CONNECT === "function") return env.SMTP_CONNECT;
+  return (await import("cloudflare:sockets")).connect;
 }
 
 export default {
@@ -182,4 +196,5 @@ export const _internal = {
   derToRaw: mfa.derToRaw,
   verifyRegistration: mfa.verifyRegistration,
   verifyAssertion: mfa.verifyAssertion,
+  buildMessage,
 };

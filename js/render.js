@@ -50,7 +50,8 @@ function resetWorker(reason) {
 }
 
 // Renders a Nunjucks layout off the main thread. Never throws.
-export function renderTemplate(layout, context, options) {
+// text: true renders plain text (no HTML escaping), for email/WhatsApp messages.
+export function renderTemplate(layout, context, options, { text = false } = {}) {
   return new Promise((resolve) => {
     const id = ++seq;
     const timer = setTimeout(() => {
@@ -59,7 +60,7 @@ export function renderTemplate(layout, context, options) {
     }, RENDER_TIMEOUT_MS);
     pending.set(id, { resolve, timer });
     try {
-      getWorker().postMessage({ type: "render", id, layout: String(layout || ""), context, options });
+      getWorker().postMessage({ type: "render", id, layout: String(layout || ""), context, options, text });
     } catch (e) {
       pending.delete(id);
       clearTimeout(timer);
@@ -201,8 +202,9 @@ export function safeFileName(name) {
   return String(name || "invoice").trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "invoice";
 }
 
-// PDF is generated on this device and downloaded; it is never uploaded or stored.
-export function downloadPdf(html, fileName) {
+// PDF is generated on this device; it is downloaded or (when sending) passed
+// through the Worker to the mail server. It is never stored.
+function buildPdf(html) {
   if (typeof window.html2canvas !== "function" || !window.jspdf || !window.jspdf.jsPDF) {
     return Promise.reject(new Error("PDF library failed to load. Use Print → Save as PDF instead."));
   }
@@ -221,6 +223,15 @@ export function downloadPdf(html, fileName) {
       imgHeight = pageHeight;
     }
     pdf.addImage(canvas.toDataURL("image/png"), "PNG", (pageWidth - imgWidth) / 2, 0, imgWidth, imgHeight, undefined, "FAST");
-    pdf.save(`${safeFileName(fileName)}.pdf`);
+    return pdf;
   });
+}
+
+export async function downloadPdf(html, fileName) {
+  (await buildPdf(html)).save(`${safeFileName(fileName)}.pdf`);
+}
+
+// The PDF as a Blob (for email attachments and the share sheet).
+export async function makePdf(html) {
+  return (await buildPdf(html)).output("blob");
 }

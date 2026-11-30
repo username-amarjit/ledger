@@ -2,7 +2,7 @@
 // through store.js and all template rendering through render.js.
 import * as M from "./model.js";
 import { createStore, passkeysSupported } from "./store.js";
-import { renderTemplate, createPreview, printInvoice, downloadPdf, messageHtml } from "./render.js";
+import { renderTemplate, createPreview, printInvoice, downloadPdf, makePdf, messageHtml } from "./render.js";
 import { STARTER_DESIGNS, DEFAULT_LAYOUT, premnathStarterTemplate, sampleInvoice } from "./layouts.js";
 import qrcode from "../vendor/qrcode-generator.esm.js";
 
@@ -690,6 +690,7 @@ async function enterApp() {
   populateStarterSelect();
   clearTemplateForm();
   clearCustomerForm();
+  clearConnectionForm();
   refreshAll();
   offerDrafts();
   setPill("synced");
@@ -726,9 +727,11 @@ function refreshAll() {
   renderCustomerList();
   populateTemplatePicker();
   populateCustomerPicker();
+  populateSendSelects();
   populateHistoryFilter();
   renderHistory();
   refreshSelectionUI();
+  if ($("view-settings").classList.contains("active")) renderConnections();
 }
 
 let lastCheck = 0;
@@ -804,6 +807,17 @@ function describeError(e) {
     case "VALIDATION":
     case "TEMPLATE_MISSING":
     case "BUSY":
+    case "SMTP_AUTH":
+    case "SMTP_RECIPIENT":
+    case "SMTP_FAILED":
+    case "SMTP_UNREACHABLE":
+    case "SMTP_TIMEOUT":
+    case "NO_PASSWORD":
+    case "BAD_ADDRESS":
+    case "SEND_LIMIT":
+    case "NOT_FOUND":
+    case "PDF_FAILED":
+    case "TOO_LARGE":
       return e.message;
     default:
       return `Save failed: ${e.message || "unknown error"}. Nothing was saved.`;
@@ -852,7 +866,7 @@ async function resolveConflict(e, entityLabel, fields, mine) {
 // ================================================================ TEMPLATES
 
 const designPreview = createPreview($("designPreview"));
-const TEMPLATE_INPUTS = ["t-label", "t-bizname", "t-address", "t-phone", "t-email", "t-taxid", "t-currency", "t-prefix", "t-taxrate", "t-termdays", "t-bank", "t-terms", "t-layout"];
+const TEMPLATE_INPUTS = ["t-label", "t-bizname", "t-address", "t-phone", "t-email", "t-taxid", "t-currency", "t-prefix", "t-taxrate", "t-termdays", "t-bank", "t-terms", "t-layout", "t-send-email-conn", "t-send-subject", "t-send-body", "t-send-wa-conn", "t-send-wa-msg"];
 const TEMPLATE_FIELDS = [
   ["Label", (r) => r.label],
   ["Business name", (r) => r.business?.name],
@@ -867,15 +881,34 @@ const TEMPLATE_FIELDS = [
   ["Bank / payment details", (r) => r.bank],
   ["Terms", (r) => r.terms],
   ["Custom fields", (r) => (r.customFields || []).map((f) => `${f.label}: ${f.scope === "template" ? f.value || "—" : "per invoice"}`).join("\n")],
+  ["Sending", (r) => { const s = r.send || {}; return [s.emailConnectionId && `Email via ${(store.connection(s.emailConnectionId) || {}).name || s.emailConnectionId}`, s.emailSubject && `Subject: ${s.emailSubject}`, s.emailBody && "Custom email message", s.whatsappConnectionId && "WhatsApp connection set", s.whatsappMessage && "Custom WhatsApp message"].filter(Boolean).join("\n"); }],
   ["Invoice design", (r) => r.layout, () => ["Your edited design", "Their edited design"]],
 ];
+
+// Connection pickers (template Sending section); keeps the current choice.
+function populateConnectionSelect(sel, type, value) {
+  const want = value !== undefined ? value : sel.value;
+  const list = store.connections().filter((c) => c.type === type);
+  const known = list.some((c) => c.id === want);
+  sel.innerHTML = `<option value="">${type === "email" ? "Choose when sending" : "None (just the message)"}</option>${list.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}${c.type === "email" && c.email ? ` (${esc(c.email.address)})` : ""}</option>`).join("")}${want && !known ? `<option value="${esc(want)}">A connection you can't use</option>` : ""}`;
+  sel.value = want || "";
+}
+function populateSendSelects() {
+  populateConnectionSelect($("t-send-email-conn"), "email");
+  populateConnectionSelect($("t-send-wa-conn"), "whatsapp");
+}
 
 function populateStarterSelect() {
   $("t-starter").innerHTML = STARTER_DESIGNS.map((d) => `<option value="${esc(d.id)}">${esc(d.label)}</option>`).join("");
 }
 
 function clearTemplateForm() {
-  for (const id of ["t-label", "t-bizname", "t-address", "t-phone", "t-email", "t-taxid", "t-bank", "t-terms"]) $(id).value = "";
+  for (const id of ["t-label", "t-bizname", "t-address", "t-phone", "t-email", "t-taxid", "t-bank", "t-terms", "t-send-subject", "t-send-body", "t-send-wa-msg"]) $(id).value = "";
+  $("t-send-subject").placeholder = M.DEFAULT_SEND.emailSubject;
+  $("t-send-body").placeholder = M.DEFAULT_SEND.emailBody;
+  $("t-send-wa-msg").placeholder = M.DEFAULT_SEND.whatsappMessage;
+  populateConnectionSelect($("t-send-email-conn"), "email", "");
+  populateConnectionSelect($("t-send-wa-conn"), "whatsapp", "");
   $("t-currency").value = "₹";
   $("t-prefix").value = "INV-";
   $("t-taxrate").value = 0;
@@ -916,6 +949,12 @@ function fillTemplateForm(t, { fromDraft = false } = {}) {
   $("t-bank").value = t.bank || "";
   $("t-terms").value = t.terms || "";
   $("t-layout").value = t.layout || DEFAULT_LAYOUT;
+  const send = t.send || {};
+  populateConnectionSelect($("t-send-email-conn"), "email", send.emailConnectionId || "");
+  populateConnectionSelect($("t-send-wa-conn"), "whatsapp", send.whatsappConnectionId || "");
+  $("t-send-subject").value = send.emailSubject || "";
+  $("t-send-body").value = send.emailBody || "";
+  $("t-send-wa-msg").value = send.whatsappMessage || "";
   ui.formCustomFields = structuredClone(t.customFields || []);
   ui.templateDirty = fromDraft;
   if (!fromDraft) ui.editingTemplate = t.version ? { id: t.id, baseVersion: t.version } : null;
@@ -949,6 +988,13 @@ function readTemplateRecord() {
     terms: $("t-terms").value.trim(),
     customFields: structuredClone(ui.formCustomFields),
     layout: $("t-layout").value,
+    send: {
+      emailConnectionId: $("t-send-email-conn").value,
+      emailSubject: $("t-send-subject").value.trim(),
+      emailBody: $("t-send-body").value.trim(),
+      whatsappConnectionId: $("t-send-wa-conn").value,
+      whatsappMessage: $("t-send-wa-msg").value.trim(),
+    },
   };
 }
 
@@ -1130,10 +1176,11 @@ $("templateList").addEventListener("click", async (e) => {
 
 // ================================================================ CUSTOMERS
 
-const CUSTOMER_FIELDS = [["Name", (r) => r.name], ["Address", (r) => r.address], ["Email", (r) => r.email], ["Tax ID", (r) => r.taxid]];
+const CUSTOMER_FIELDS = [["Name", (r) => r.name], ["Address", (r) => r.address], ["Email", (r) => r.email], ["Tax ID", (r) => r.taxid], ["Send invoices to", (r) => r.sendTo], ["CC", (r) => r.sendCc], ["WhatsApp", (r) => r.whatsapp]];
+const CUSTOMER_INPUTS = ["cu-name", "cu-address", "cu-email", "cu-taxid", "cu-sendto", "cu-sendcc", "cu-whatsapp"];
 
 function clearCustomerForm() {
-  for (const id of ["cu-name", "cu-address", "cu-email", "cu-taxid"]) $(id).value = "";
+  for (const id of CUSTOMER_INPUTS) $(id).value = "";
   ui.editingCustomer = null;
   ui.newCustomerId = M.newId("cus");
   $("customerFormTitle").textContent = "Add a customer";
@@ -1142,7 +1189,7 @@ function clearCustomerForm() {
 }
 function setCustomerReadOnly(ro) {
   $("customerReadOnly").classList.toggle("hidden", !ro);
-  for (const id of ["cu-name", "cu-address", "cu-email", "cu-taxid"]) $(id).disabled = ro;
+  for (const id of CUSTOMER_INPUTS) $(id).disabled = ro;
   $("saveCustomerBtn").classList.toggle("hidden", ro);
   $("cancelCustomerEdit").textContent = ro ? "Close" : "Cancel edit";
 }
@@ -1151,6 +1198,9 @@ function fillCustomerForm(c) {
   $("cu-address").value = c.address || "";
   $("cu-email").value = c.email || "";
   $("cu-taxid").value = c.taxid || "";
+  $("cu-sendto").value = c.sendTo || "";
+  $("cu-sendcc").value = c.sendCc || "";
+  $("cu-whatsapp").value = c.whatsapp || "";
   ui.editingCustomer = { id: c.id, baseVersion: c.version };
   const ro = !store.canEdit(c);
   $("customerFormTitle").textContent = `${ro ? "View" : "Edit"} customer — ${c.name}`;
@@ -1168,6 +1218,9 @@ $("saveCustomerBtn").addEventListener("click", () =>
         address: $("cu-address").value.trim(),
         email: $("cu-email").value.trim(),
         taxid: $("cu-taxid").value.trim(),
+        sendTo: $("cu-sendto").value.trim(),
+        sendCc: $("cu-sendcc").value.trim(),
+        whatsapp: $("cu-whatsapp").value.trim(),
       },
       ui.editingCustomer ? ui.editingCustomer.baseVersion : null,
     ),
@@ -1859,16 +1912,29 @@ function invoiceRow(r, actions) {
   const tplLabel = (store.template(r.templateId) || {}).label || snap.label || "Deleted template";
   const deleted = r.deletedAt ? ` · deleted ${esc(fmtDate(r.deletedAt.slice(0, 10)))} by ${esc(personName(r.deletedBy) || "—")}` : "";
   return `<div class="list-row"><div><div class="list-title">${esc(r.client?.name || "—")}${ownershipHtml(r)}</div>
-    <div class="list-sub">${esc(r.number)} · ${esc(tplLabel)} · ${esc(fmtDate(r.date))} · ${esc(money(r.totals ? r.totals.grand : 0, snap.currency))}${deleted}</div>
+    <div class="list-sub">${esc(r.number)} · ${esc(tplLabel)} · ${esc(fmtDate(r.date))} · ${esc(money(r.totals ? r.totals.grand : 0, snap.currency))}${deleted}${r.deletedAt ? "" : sentHtml(r)}</div>
     <div class="list-meta">Saved ${esc(fmtWhen(r.updatedAt))} by ${esc(personName(r.updatedBy) || "—")}</div></div>
     <div class="list-actions">${actions.map(([act, label, danger]) => `<button class="icon-btn${danger ? " danger" : ""}" data-act="${act}" data-id="${esc(r.id)}" type="button">${label}</button>`).join("")}</div></div>`;
 }
 
 function rowActions(r, deleted) {
-  if (!store.canEdit(r)) return [["open", "View"], ["dup", "Duplicate"]];
-  const acts = deleted ? [["restore", "Restore"], ["purge", "Delete forever", true]] : [["open", "Open"], ["dup", "Duplicate"], ["del", "Delete", true]];
-  if (store.isAdmin() && !deleted) acts.splice(2, 0, ["share", "Share…"]);
+  if (!store.canEdit(r)) return [["open", "View"], ["send", "Send…"], ["dup", "Duplicate"]];
+  const acts = deleted ? [["restore", "Restore"], ["purge", "Delete forever", true]] : [["open", "Open"], ["send", "Send…"], ["dup", "Duplicate"], ["del", "Delete", true]];
+  if (store.isAdmin() && !deleted) acts.splice(3, 0, ["share", "Share…"]);
   return acts;
+}
+
+function sentHtml(r) {
+  const sends = r.sends || [];
+  const s = sends.at(-1);
+  if (!s) return "";
+  const how = s.channel === "email" ? "emailed" : "sent on WhatsApp";
+  const more = sends.length > 1 ? ` (sent ${sends.length}× in all)` : "";
+  const list = sends
+    .slice(-10)
+    .map((x) => `${fmtWhen(x.at)} · ${x.channel === "email" ? `email to ${(x.to || []).join(", ")}` : `WhatsApp${(x.to || []).length ? ` to ${x.to[0]}` : ""}`} · by ${personName(x.by)}`)
+    .join("\n");
+  return ` · <span class="badge ok" title="${esc(list)}">${how} ${esc(fmtDate(String(s.at).slice(0, 10)))}${more}</span>`;
 }
 
 function renderHistory() {
@@ -1981,6 +2047,7 @@ async function historyAction(act, id) {
   }
   if (act === "dup") return duplicateInvoice(rec);
   if (act === "share") return shareDialog("invoice", rec, `invoice ${rec.number}`);
+  if (act === "send") return openSendDialog(rec);
   const verbs = {
     del: ["Move to Recently deleted?", `Invoice ${rec.number} for ${rec.client?.name} will be moved to “Recently deleted”. You can restore it any time.`, "Delete"],
     purge: ["Delete permanently?", `Invoice ${rec.number} will be removed from the app. It stays recoverable from the GitHub history, but its number can then be reused.`, "Delete forever"],
@@ -2017,8 +2084,133 @@ function renderSettings() {
   $("passwordManaged").classList.toggle("hidden", !store.bootstrap);
   $("usersCard").classList.toggle("hidden", !store.isAdmin());
   renderSecurity();
+  renderConnections();
   if (store.isAdmin()) renderUserList();
 }
+
+// ---------------------------------------------------------------- connections
+
+function connectionSub(c) {
+  if (c.type === "whatsapp") return `WhatsApp${c.whatsapp && c.whatsapp.note ? ` · ${esc(c.whatsapp.note)}` : ""}`;
+  const pw = c.secretSet ? "app password saved" : '<span class="badge danger">no app password yet</span>';
+  return `Email · ${esc((c.email || {}).address || "")}${c.email && c.email.fromName ? ` as “${esc(c.email.fromName)}”` : ""} · ${pw}`;
+}
+
+function renderConnections() {
+  const list = store.connections();
+  $("connectionList").innerHTML = list.length
+    ? list
+        .map((c) => {
+          const acts = [];
+          if (store.canEdit(c)) acts.push(["edit", "Edit"]);
+          if (c.type === "email") acts.push(["test", "Send test email"]);
+          if (store.isAdmin()) acts.push(["share", "Share…"]);
+          if (store.canEdit(c)) acts.push(["del", "Delete", true]);
+          return `<div class="list-row"><div><div class="list-title">${esc(c.name)}${ownershipHtml(c)}</div><div class="list-sub">${connectionSub(c)}</div></div>
+            <div class="list-actions">${acts.map(([a, label, danger]) => `<button class="icon-btn${danger ? " danger" : ""}" data-act="${a}" data-id="${esc(c.id)}" type="button">${label}</button>`).join("")}</div></div>`;
+        })
+        .join("")
+    : '<p class="section-hint">No connections yet.</p>';
+}
+
+function connTypeChanged() {
+  const email = $("cn-type").value === "email";
+  document.querySelectorAll("#connectionsCard .cn-email").forEach((el) => el.classList.toggle("hidden", !email));
+  document.querySelectorAll("#connectionsCard .cn-whatsapp").forEach((el) => el.classList.toggle("hidden", email));
+}
+$("cn-type").addEventListener("change", connTypeChanged);
+
+function clearConnectionForm() {
+  ui.editingConnection = null;
+  for (const id of ["cn-name", "cn-address", "cn-fromname", "cn-replyto", "cn-secret", "cn-note"]) $(id).value = "";
+  $("cn-type").value = "email";
+  $("cn-type").disabled = false;
+  $("cn-secret").placeholder = "16 letters from Google";
+  $("connFormTitle").textContent = "Add a connection";
+  $("cancelConnBtn").classList.add("hidden");
+  connTypeChanged();
+}
+
+function fillConnectionForm(c) {
+  ui.editingConnection = { id: c.id, baseVersion: c.version };
+  $("cn-type").value = c.type;
+  $("cn-type").disabled = true;
+  $("cn-name").value = c.name || "";
+  $("cn-address").value = (c.email || {}).address || "";
+  $("cn-fromname").value = (c.email || {}).fromName || "";
+  $("cn-replyto").value = (c.email || {}).replyTo || "";
+  $("cn-note").value = (c.whatsapp || {}).note || "";
+  $("cn-secret").value = "";
+  $("cn-secret").placeholder = c.secretSet ? "Saved. Leave empty to keep it" : "16 letters from Google";
+  $("connFormTitle").textContent = `Edit connection — ${c.name}`;
+  $("cancelConnBtn").classList.remove("hidden");
+  connTypeChanged();
+  $("cn-name").focus();
+}
+$("cancelConnBtn").addEventListener("click", clearConnectionForm);
+
+$("saveConnBtn").addEventListener("click", () =>
+  exclusive("connection", async () => {
+    const status = $("connStatus");
+    const type = $("cn-type").value;
+    const record = {
+      id: ui.editingConnection ? ui.editingConnection.id : M.newId("con"),
+      type,
+      name: $("cn-name").value.trim(),
+      ...(type === "email"
+        ? { email: { address: $("cn-address").value.trim().toLowerCase(), fromName: $("cn-fromname").value.trim(), replyTo: $("cn-replyto").value.trim().toLowerCase() } }
+        : { whatsapp: { note: $("cn-note").value.trim() } }),
+    };
+    const problems = M.validateConnection(record);
+    if (problems.length) return setStatus(status, esc(`Can't save: ${problems.join("; ")}.`), "err");
+    const secret = $("cn-secret").value;
+    if (type === "email" && !ui.editingConnection && !secret.trim()) return setStatus(status, "Paste the Gmail app password too.", "err");
+    const btn = $("saveConnBtn");
+    setBusy(btn, true);
+    try {
+      const res = await store.saveConnection(record, ui.editingConnection ? ui.editingConnection.baseVersion : null);
+      if (type === "email" && secret.trim()) await store.setConnectionSecret(record.id, secret);
+      clearConnectionForm();
+      renderConnections();
+      setStatus(status, `${esc(record.name)} — ${commitHtml(res.commit)}${type === "email" && secret.trim() ? " App password stored (encrypted)." : ""}`, "ok");
+    } catch (e) {
+      setStatus(status, esc(e.code === "CONFLICT" ? "Someone else changed this connection. It's been reloaded; check it and save again." : describeError(e)), "err");
+      if (e.code === "CONFLICT") clearConnectionForm();
+    } finally {
+      setBusy(btn, false);
+    }
+  }),
+);
+
+$("connectionList").addEventListener("click", (e) => {
+  const btn = e.target.closest(".icon-btn");
+  if (!btn) return;
+  const c = store.connection(btn.dataset.id);
+  if (!c) return;
+  const act = btn.dataset.act;
+  if (act === "edit") return fillConnectionForm(c);
+  if (act === "share") return exclusive(`share-${c.id}`, () => shareDialog("connection", c, `the ${c.name} connection`));
+  exclusive(`conn-${c.id}`, async () => {
+    try {
+      if (act === "test") {
+        const to = await promptText(`Send a test email through ${c.name}`, "Who should receive it?", (store.user && store.user.email) || (c.email || {}).address || "");
+        if (!to) return;
+        setBusy(btn, true, "Sending…");
+        const out = await store.testConnection(c.id, to);
+        toast(`Test email sent to ${out.to.join(", ")}`);
+      } else if (act === "del") {
+        if (!(await confirmDialog(`Delete ${c.name}?`, "Templates that use it will ask which connection to use when sending. Its stored app password is deleted too.", "Delete"))) return;
+        await store.deleteConnection(c.id, c.version);
+        if (ui.editingConnection && ui.editingConnection.id === c.id) clearConnectionForm();
+        toast("Connection deleted");
+      }
+    } catch (err) {
+      toast(describeError(err));
+    } finally {
+      setBusy(btn, false);
+    }
+  });
+});
 
 function renderSecurity() {
   const m = store.mfa || { passkeys: [], totp: false, recoveryLeft: 0 };
@@ -2241,6 +2433,192 @@ $("inviteBtn").addEventListener("click", () =>
     }
   }),
 );
+
+// ================================================================ SENDING
+
+async function invoiceHtmlFor(rec) {
+  const snap = store.snapshotOf(rec);
+  if (!snap) return { ok: false, error: "This invoice's frozen template copy is missing." };
+  return renderTemplate(snap.layout, M.buildRenderContext(rec, snap), M.renderOptions(snap, store.settings()));
+}
+
+// Subject/message texts use the same {{ }} fields as the design (plain text).
+async function renderSendText(text, rec) {
+  const snap = store.snapshotOf(rec) || {};
+  const res = await renderTemplate(text, M.buildRenderContext(rec, snap), M.renderOptions(snap, store.settings()), { text: true });
+  return res.ok ? res.html.trim() : text;
+}
+
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+async function openSendDialog(rec) {
+  const tpl = store.template(rec.templateId);
+  const cust = rec.customerId ? store.customer(rec.customerId) : null;
+  const d = M.sendDefaults(tpl, cust, rec);
+  const emailConns = store.connections().filter((c) => c.type === "email");
+  const waConns = store.connections().filter((c) => c.type === "whatsapp");
+  const pickEmail = emailConns.some((c) => c.id === d.emailConnectionId) ? d.emailConnectionId : (emailConns[0] || {}).id || "";
+  const pickWa = waConns.some((c) => c.id === d.whatsappConnectionId) ? d.whatsappConnectionId : "";
+  const [subject, body, waText] = await Promise.all([renderSendText(d.emailSubject, rec), renderSendText(d.emailBody, rec), renderSendText(d.whatsappMessage, rec)]);
+  const fileName = safeName(`Invoice-${rec.number}`);
+  const sends = (rec.sends || []).slice(-5).reverse();
+  const opt = (c, sel) => `<option value="${esc(c.id)}"${c.id === sel ? " selected" : ""}>${esc(c.name)}${c.email ? ` (${esc(c.email.address)})` : ""}${c.type === "email" && !c.secretSet ? " — no app password" : ""}</option>`;
+  const p = dialog({
+    title: `Send invoice ${rec.number}`,
+    wide: true,
+    bodyHtml: `<div class="mode-toggle send-tabs"><button class="mode-btn active" data-tab="email" type="button">Email</button><button class="mode-btn" data-tab="whatsapp" type="button">WhatsApp</button></div>
+      <div id="sdEmail">${
+        emailConns.length
+          ? `<div class="field-grid">
+          <div class="field full"><label for="sd-conn">From</label><select id="sd-conn">${emailConns.map((c) => opt(c, pickEmail)).join("")}</select></div>
+          <div class="field full"><label for="sd-to">To</label><input type="text" id="sd-to" value="${esc(d.emailTo.join(", "))}" placeholder="name@company.com, other@company.com"></div>
+          <div class="field full"><label for="sd-cc">CC</label><input type="text" id="sd-cc" value="${esc(d.emailCc.join(", "))}"></div>
+          <div class="field full"><label for="sd-subject">Subject</label><input type="text" id="sd-subject" value="${esc(subject)}"></div>
+          <div class="field full"><label for="sd-body">Message</label><textarea id="sd-body" rows="7">${esc(body)}</textarea></div>
+        </div>
+        <p class="section-hint">The invoice is attached as ${esc(fileName)}.pdf. Changes here apply to this email only.</p>
+        <div class="btn-row"><button class="btn btn-primary" id="sd-send" type="button">Send email</button><span class="save-status" id="sd-email-status" aria-live="polite"></span></div>`
+          : `<p class="section-hint">No email connection yet. Add one in <b>Settings → Connections</b> (a Gmail address and its app password).</p>`
+      }</div>
+      <div id="sdWhatsApp" class="hidden">
+        <div class="field-grid">
+          ${waConns.length ? `<div class="field full"><label for="sd-wa-conn">Connection</label><select id="sd-wa-conn"><option value="">None</option>${waConns.map((c) => opt(c, pickWa)).join("")}</select></div>` : ""}
+          <div class="field full"><label for="sd-wa-to">WhatsApp number</label><input type="tel" id="sd-wa-to" value="${esc(d.whatsappTo)}" placeholder="+91 98765 43210"></div>
+          <div class="field full"><label for="sd-wa-msg">Message</label><textarea id="sd-wa-msg" rows="3">${esc(waText)}</textarea></div>
+        </div>
+        <p class="section-hint">WhatsApp sends from your phone or computer. <b>Share PDF</b> opens the share sheet with the PDF and message: choose WhatsApp, then the chat. <b>Open chat</b> opens the customer's chat with the message and downloads the PDF for you to attach.</p>
+        <div class="btn-row">
+          <button class="btn btn-primary" id="sd-wa-share" type="button">Share PDF…</button>
+          <button class="btn btn-ghost" id="sd-wa-open" type="button">Open chat</button>
+          <button class="btn btn-text hidden" id="sd-wa-done" type="button">Mark as sent</button>
+          <span class="save-status" id="sd-wa-status" aria-live="polite"></span>
+        </div>
+      </div>
+      ${sends.length ? `<div class="sub-title">Sent before</div><ul class="send-log">${sends.map((s) => `<li>${esc(fmtWhen(s.at))} · ${s.channel === "email" ? `email to ${esc((s.to || []).join(", "))}` : `WhatsApp${(s.to || []).length ? ` to ${esc(s.to[0])}` : ""}`} · by ${esc(personName(s.by))}</li>`).join("")}</ul>` : ""}
+      <p class="section-hint" id="sd-pdf">Preparing the PDF…</p>`,
+    actions: [{ label: "Close", value: null }],
+  });
+
+  // The PDF is made up front: a phone's share sheet must open right after the tap.
+  let pdf = null;
+  const pdfReady = (async () => {
+    const res = await invoiceHtmlFor(rec);
+    if (!res.ok) throw new Error(`Template error — ${res.error}`);
+    pdf = await makePdf(res.html);
+    return pdf;
+  })();
+  const shareFile = () => new File([pdf], `${fileName}.pdf`, { type: "application/pdf" });
+  pdfReady.then(
+    () => {
+      if (!$("sd-pdf")) return;
+      $("sd-pdf").textContent = `PDF ready (${Math.max(1, Math.round(pdf.size / 1024))} KB). It's made on this device and never stored.`;
+      const canShare = typeof navigator.canShare === "function" && navigator.canShare({ files: [shareFile()] });
+      if (!canShare && $("sd-wa-share")) $("sd-wa-share").classList.add("hidden");
+    },
+    (e) => {
+      if (!$("sd-pdf")) return;
+      $("sd-pdf").textContent = `Couldn't make the PDF: ${e.message}`;
+      $("sd-pdf").className = "section-hint err-text";
+    },
+  );
+
+  document.querySelectorAll(".send-tabs .mode-btn").forEach((b) =>
+    b.addEventListener("click", () => {
+      document.querySelectorAll(".send-tabs .mode-btn").forEach((x) => x.classList.toggle("active", x === b));
+      $("sdEmail").classList.toggle("hidden", b.dataset.tab !== "email");
+      $("sdWhatsApp").classList.toggle("hidden", b.dataset.tab !== "whatsapp");
+    }),
+  );
+
+  if ($("sd-send")) {
+    $("sd-send").addEventListener("click", () =>
+      exclusive("send-email", async () => {
+        const status = $("sd-email-status");
+        const to = M.parseEmailList($("sd-to").value);
+        const cc = M.parseEmailList($("sd-cc").value);
+        const bad = [...to.bad, ...cc.bad];
+        if (bad.length) return setStatus(status, `“${esc(bad[0])}” isn't a valid email address.`, "err");
+        if (!to.ok.length) return setStatus(status, "Add at least one recipient.", "err");
+        const btn = $("sd-send");
+        setBusy(btn, true, "Sending…");
+        setStatus(status, pdf ? "Sending…" : "Preparing the PDF…");
+        try {
+          const file = pdf || (await pdfReady);
+          setStatus(status, "Sending…");
+          const out = await store.sendEmail({ invoiceId: rec.id, connectionId: $("sd-conn").value, to: to.ok, cc: cc.ok, subject: $("sd-subject").value, text: $("sd-body").value, pdf: file, fileName });
+          setStatus(status, `Sent to ${esc(to.ok.join(", "))}. ${out.logged ? `Recorded on the invoice · ${commitHtml(out.commit)}` : esc(out.warning || "")}`, "ok");
+          toast(`Invoice ${rec.number} emailed`);
+        } catch (e) {
+          setStatus(status, esc(describeError(e)), "err");
+        } finally {
+          setBusy(btn, false);
+        }
+      }),
+    );
+  }
+
+  const waLog = async () => {
+    const status = $("sd-wa-status");
+    try {
+      const out = await store.logWhatsApp({ invoiceId: rec.id, connectionId: $("sd-wa-conn") ? $("sd-wa-conn").value : "", to: $("sd-wa-to").value });
+      setStatus(status, `Recorded on the invoice · ${commitHtml(out.commit)}`, "ok");
+      $("sd-wa-done").classList.add("hidden");
+    } catch (e) {
+      setStatus(status, esc(describeError(e)), "err");
+    }
+  };
+  $("sd-wa-share").addEventListener("click", async () => {
+    const status = $("sd-wa-status");
+    if (!pdf) return setStatus(status, "The PDF is still being prepared; try again in a moment.", "err");
+    try {
+      await navigator.share({ files: [shareFile()], text: $("sd-wa-msg").value });
+      setStatus(status, "Shared.");
+      await waLog();
+    } catch (e) {
+      if (e && e.name === "AbortError") return setStatus(status, "Sharing cancelled.");
+      setStatus(status, `Sharing didn't work here (${esc(e.message || e)}). Use Open chat instead.`, "err");
+    }
+  });
+  $("sd-wa-open").addEventListener("click", async () => {
+    const status = $("sd-wa-status");
+    const phone = M.normalizePhone($("sd-wa-to").value);
+    if (!phone) return setStatus(status, "Enter the WhatsApp number with country code, e.g. +91 98765 43210.", "err");
+    // Open the chat first (a popup must follow the click), then download the PDF.
+    window.open(`https://wa.me/${phone}?text=${encodeURIComponent($("sd-wa-msg").value)}`, "_blank", "noopener");
+    try {
+      saveBlob(pdf || (await pdfReady), `${fileName}.pdf`);
+      setStatus(status, "Chat opened and the PDF downloaded: attach it in WhatsApp, send, then click Mark as sent.");
+      $("sd-wa-done").classList.remove("hidden");
+    } catch (e) {
+      setStatus(status, `Couldn't make the PDF: ${esc(e.message)}`, "err");
+    }
+  });
+  $("sd-wa-done").addEventListener("click", () => exclusive("wa-log", waLog));
+  await p;
+}
+
+const safeName = (s) =>
+  String(s || "invoice")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/[-.]*-[-.]*/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "") || "invoice";
+
+$("sendInvoiceBtn").addEventListener("click", () => {
+  const d = ui.draft;
+  if (!d || d.baseVersion == null) return toast("Save the invoice first — the PDF that's sent is made from the saved invoice.");
+  if (d.dirty) return toast("Save your changes first — the PDF that's sent is made from the saved invoice.");
+  const rec = store.invoice(d.id);
+  if (rec) exclusive("send-dialog", () => openSendDialog(rec));
+});
 
 // ================================================================ drafts on start
 

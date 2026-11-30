@@ -9,6 +9,7 @@ export const PATHS = Object.freeze({
   settings: "data/settings.json",
   templates: "data/templates.json",
   customers: "data/customers.json",
+  connections: "data/connections.json",
   invoicesDir: "data/invoices/",
 });
 export const INVOICE_PATH_RE = /^data\/invoices\/(\d{4}(?:-\d{2})?)\.json$/;
@@ -96,7 +97,7 @@ export function invoicePath(fy) {
   return `${PATHS.invoicesDir}${fy}.json`;
 }
 export function isDataPath(path) {
-  return path === PATHS.settings || path === PATHS.templates || path === PATHS.customers || INVOICE_PATH_RE.test(path);
+  return path === PATHS.settings || path === PATHS.templates || path === PATHS.customers || path === PATHS.connections || INVOICE_PATH_RE.test(path);
 }
 
 // ---------------------------------------------------------------- money
@@ -163,6 +164,7 @@ export function docKind(path) {
   if (path === PATHS.settings) return "settings";
   if (path === PATHS.templates) return "templates";
   if (path === PATHS.customers) return "customers";
+  if (path === PATHS.connections) return "connections";
   if (INVOICE_PATH_RE.test(path)) return "invoices";
   throw new LedgerError("INVALID_PATH", `Not a Ledger data file: ${path}`);
 }
@@ -172,6 +174,7 @@ export function emptyDoc(path) {
   if (kind === "settings") return { schemaVersion: SCHEMA_VERSION, version: 0, ...DEFAULT_SETTINGS };
   if (kind === "templates") return { schemaVersion: SCHEMA_VERSION, templates: [] };
   if (kind === "customers") return { schemaVersion: SCHEMA_VERSION, customers: [] };
+  if (kind === "connections") return { schemaVersion: SCHEMA_VERSION, connections: [] };
   return { schemaVersion: SCHEMA_VERSION, fiscalYear: INVOICE_PATH_RE.exec(path)[1], snapshots: {}, invoices: [] };
 }
 
@@ -213,6 +216,7 @@ export function validateDoc(path, doc) {
   };
   if (kind === "templates") list("templates", validateTemplate);
   if (kind === "customers") list("customers", validateCustomer);
+  if (kind === "connections") list("connections", validateConnection);
   if (kind === "invoices") {
     if (!doc.snapshots || typeof doc.snapshots !== "object" || Array.isArray(doc.snapshots)) p.push('"snapshots" must be an object');
     list("invoices", (r) => {
@@ -247,7 +251,67 @@ export function validateTemplate(t) {
 }
 
 export function validateCustomer(c) {
-  return isStr(c.name) && c.name.trim() ? [] : ["needs a name"];
+  const e = isStr(c.name) && c.name.trim() ? [] : ["needs a name"];
+  for (const [k, label] of [["sendTo", "invoice email"], ["sendCc", "CC email"]]) {
+    if (c[k] && parseEmailList(c[k]).bad.length) e.push(`${label} "${parseEmailList(c[k]).bad[0]}" doesn't look right`);
+  }
+  if (c.whatsapp && !normalizePhone(c.whatsapp)) e.push("WhatsApp number should be like +91 98765 43210");
+  return e;
+}
+
+// ---------------------------------------------------------------- connections + sending
+
+export const EMAIL_RE = /^[^\s@"<>,;()\\[\]]+@[^\s@"<>,;()\\[\]]+\.[^\s@"<>,;()\\[\]]+$/;
+
+// "a@x.com, b@y.com; c@z.com" → { ok: [...], bad: [...] }
+export function parseEmailList(text) {
+  const parts = String(text || "").split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);
+  return { ok: parts.filter((p) => EMAIL_RE.test(p)), bad: parts.filter((p) => !EMAIL_RE.test(p)) };
+}
+
+// Digits with country code, for wa.me links: "+91 98765-43210" → "919876543210".
+// A 10-digit number is taken as Indian (+91).
+export function normalizePhone(text) {
+  const digits = String(text || "").replace(/[^\d]/g, "");
+  const full = digits.length === 10 ? `91${digits}` : digits.replace(/^0+/, "");
+  return /^\d{11,15}$/.test(full) ? full : "";
+}
+
+export function validateConnection(c) {
+  const e = [];
+  if (!isStr(c.name) || !c.name.trim()) e.push("needs a name");
+  if (c.type !== "email" && c.type !== "whatsapp") e.push("type must be email or whatsapp");
+  if (c.type === "email") {
+    if (!c.email || !EMAIL_RE.test(String(c.email.address || ""))) e.push("needs the Gmail address it sends from");
+    if (c.email && c.email.replyTo && !EMAIL_RE.test(c.email.replyTo)) e.push("reply-to address doesn't look right");
+  }
+  return e;
+}
+
+// Default texts (templates can override them; every send can be edited).
+export const DEFAULT_SEND = Object.freeze({
+  emailSubject: "Invoice {{ invoice.number }} from {{ business.name }}",
+  emailBody:
+    "Dear {{ client.name }},\n\nPlease find attached invoice {{ invoice.number }} dated {{ invoice.date | date }} for {{ totals.grand | money }}.\n\nThank you,\n{{ business.name }}{% if business.phone %}\n{{ business.phone }}{% endif %}",
+  whatsappMessage: "Invoice {{ invoice.number }} from {{ business.name }} for {{ totals.grand | money }}. The PDF is attached.",
+});
+
+// Where and how an invoice is sent by default: the template picks the
+// connections and texts, the customer picks the recipients.
+export function sendDefaults(template, customer, invoice) {
+  const s = (template && template.send) || {};
+  const c = customer || {};
+  const to = parseEmailList(c.sendTo || c.email || (invoice && invoice.client && invoice.client.email) || "").ok;
+  return {
+    emailConnectionId: s.emailConnectionId || "",
+    emailTo: to,
+    emailCc: parseEmailList(c.sendCc || "").ok,
+    emailSubject: s.emailSubject || DEFAULT_SEND.emailSubject,
+    emailBody: s.emailBody || DEFAULT_SEND.emailBody,
+    whatsappConnectionId: s.whatsappConnectionId || "",
+    whatsappTo: c.whatsapp || "",
+    whatsappMessage: s.whatsappMessage || DEFAULT_SEND.whatsappMessage,
+  };
 }
 
 export function validateInvoice(inv) {
@@ -675,11 +739,14 @@ export function applyOp(doc, op, ctx) {
       return { doc, ...upsert(doc.templates, op, ctx, "template", validateTemplate) };
     case "customer.save":
       return { doc, ...upsert(doc.customers, op, ctx, "customer", validateCustomer) };
+    case "connection.save":
+      return { doc, ...upsert(doc.connections, op, ctx, "connection", validateConnection) };
     case "template.delete":
-    case "customer.delete": {
-      const list = op.type === "template.delete" ? doc.templates : doc.customers;
-      const idx = locate(list, op, ctx, op.type.split(".")[0]);
-      const [before] = list.splice(idx, 1);
+    case "customer.delete":
+    case "connection.delete": {
+      const key = { "template.delete": "templates", "customer.delete": "customers", "connection.delete": "connections" }[op.type];
+      const idx = locate(doc[key], op, ctx, op.type.split(".")[0]);
+      const [before] = doc[key].splice(idx, 1);
       return { doc, record: before, before };
     }
     case "invoice.save": {
@@ -745,6 +812,8 @@ export function commitMessage(op, result, info = {}) {
     case "template.delete": return `Delete ${oneLine(r.label, 60)} template`;
     case "customer.save": return `${before ? "Update" : "Add"} customer ${oneLine(r.name)}`;
     case "customer.delete": return `Delete customer ${oneLine(r.name)}`;
+    case "connection.save": return `${before ? "Update" : "Add"} ${r.type === "whatsapp" ? "WhatsApp" : "email"} connection ${oneLine(r.name, 60)}`;
+    case "connection.delete": return `Delete connection ${oneLine(r.name, 60)}`;
     case "invoice.save": return `${before ? "Update" : "Create"} invoice ${num}\n\n${inv()}`.trim();
     case "invoice.delete": return `Delete invoice ${num}\n\n${inv()}`.trim();
     case "invoice.restore": return `Restore invoice ${num}\n\n${inv()}`.trim();

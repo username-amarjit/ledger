@@ -10,6 +10,7 @@
 //                           "repository" is stored as plain files in .dev-data/repo
 // Dev users (local only): amar / amar-dev-password (admin, as if from the USERS
 // secret), priya / priya-dev-password and ravi / ravi-dev-password (users)
+// Emails "sent" locally are saved as .eml files in .dev-data/outbox (nothing leaves the computer).
 //
 // Dev-only helpers on the API port (never part of the real Worker):
 //   POST /__dev/fail?status=500&path=/contents/&times=1   inject a GitHub failure
@@ -24,6 +25,7 @@ import { webcrypto } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import worker from "../worker/worker.js";
 import { createMockGitHub, installMockFetch, createMemoryKV, createMemoryRateLimiter, MOCK_GITHUB_BASE } from "./mock-github.mjs";
+import { createFakeSmtp } from "./fake-smtp.mjs";
 import { configJs, applyCsp } from "./build-config.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -71,6 +73,8 @@ const env = {
   // Local only: a fixed, public key. Never use it on Cloudflare.
   DATA_KEY: "bGVkZ2VyLWxvY2FsLWRldi1rZXktbm90LWZvci11c2U=",
   REQUIRE_ADMIN_MFA: process.argv.includes("--require-mfa") ? "true" : "false",
+  // Emails are not sent anywhere: they're saved as .eml files in .dev-data/outbox.
+  SMTP_CONNECT: createFakeSmtp({ acceptAnyPassword: true, dir: path.join(DATA, "outbox") }).connect,
 };
 // Users invited "from the app" (stored in KV like on Cloudflare).
 for (const [id, name] of [["priya", "Priya"], ["ravi", "Ravi"]]) {

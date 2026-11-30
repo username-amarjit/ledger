@@ -163,6 +163,16 @@
       <div class="design-preview-label">Live preview (sample data)</div>
       <div class="paper-wrap"><div id="designPreview"></div></div>
 
+      <div class="section-title" style="margin-top:22px;">Sending</div>
+      <p class="section-hint">Defaults for the <b>Send</b> button on invoices from this template. You can change any of it for a single send. Texts use the same <code>{{ … }}</code> fields as the design, e.g. <code>{{ invoice.number }}</code>, <code>{{ client.name }}</code>, <code>{{ totals.grand | money }}</code>. Leave a text empty to use the standard wording.</p>
+      <div class="field-grid">
+        <div class="field full"><label for="t-send-email-conn">Send emails from</label><select id="t-send-email-conn"></select></div>
+        <div class="field full"><label for="t-send-subject">Email subject</label><input type="text" id="t-send-subject"></div>
+        <div class="field full"><label for="t-send-body">Email message</label><textarea id="t-send-body" rows="6"></textarea></div>
+        <div class="field full"><label for="t-send-wa-conn">WhatsApp connection</label><select id="t-send-wa-conn"></select></div>
+        <div class="field full"><label for="t-send-wa-msg">WhatsApp message</label><textarea id="t-send-wa-msg" rows="3"></textarea></div>
+      </div>
+
       <div class="btn-row">
         <button class="btn btn-primary" id="saveTemplateBtn" type="button">Save template</button>
         <button class="btn btn-text hidden" id="cancelTemplateEdit" type="button">Cancel edit</button>
@@ -187,6 +197,9 @@
         <div class="field full"><label for="cu-address">Address</label><textarea id="cu-address"></textarea></div>
         <div class="field"><label for="cu-email">Email</label><input type="email" id="cu-email"></div>
         <div class="field"><label for="cu-taxid">Tax ID / GSTIN (optional)</label><input type="text" id="cu-taxid"></div>
+        <div class="field"><label for="cu-sendto">Send invoices to (email)</label><input type="text" id="cu-sendto" placeholder="Same as Email if empty; separate several with commas"></div>
+        <div class="field"><label for="cu-sendcc">CC (optional)</label><input type="text" id="cu-sendcc" placeholder="e.g. accounts@company.com"></div>
+        <div class="field"><label for="cu-whatsapp">WhatsApp number (optional)</label><input type="tel" id="cu-whatsapp" placeholder="+91 98765 43210"></div>
       </div>
       <div class="btn-row">
         <button class="btn btn-primary" id="saveCustomerBtn" type="button">Save customer</button>
@@ -299,6 +312,7 @@
 
         <div class="btn-row">
           <button class="btn btn-primary" id="saveInvoice" type="button">Save invoice</button>
+          <button class="btn btn-ghost" id="sendInvoiceBtn" type="button">Send…</button>
           <button class="btn btn-ghost" id="downloadPdf" type="button">Download PDF</button>
           <button class="btn btn-ghost" id="printInvoice" type="button">Print</button>
           <button class="btn btn-ghost hidden" id="duplicateOpenInvoice" type="button">Duplicate as my invoice</button>
@@ -389,6 +403,29 @@
       <div class="sub-title">Recovery codes</div>
       <p class="section-hint" id="recoveryStatus"></p>
       <div class="btn-row"><button class="btn btn-ghost" id="recoveryBtn" type="button">Make new recovery codes</button></div>
+    </div>
+
+    <div class="card" id="connectionsCard">
+      <div class="section-title">Connections</div>
+      <p class="section-hint">Where invoices are sent from. An <b>email</b> connection sends through a Gmail account using an app password. A <b>WhatsApp</b> connection holds a default message; WhatsApp on your phone or computer does the sending. Pick the defaults per template (Templates → Sending).</p>
+      <div id="connectionList"></div>
+      <div class="sub-title" id="connFormTitle">Add a connection</div>
+      <div class="notice hidden" id="connReadOnly"><span>Shared with you by the admin: you can send through it, but not change it.</span></div>
+      <div class="field-grid">
+        <div class="field"><label for="cn-type">Type</label><select id="cn-type"><option value="email">Email (Gmail)</option><option value="whatsapp">WhatsApp</option></select></div>
+        <div class="field"><label for="cn-name">Name</label><input type="text" id="cn-name" placeholder="e.g. PREMNATH Gmail"></div>
+        <div class="field cn-email"><label for="cn-address">Gmail address</label><input type="email" id="cn-address" placeholder="premnath.invoices@gmail.com" autocomplete="off"></div>
+        <div class="field cn-email"><label for="cn-fromname">Sender name</label><input type="text" id="cn-fromname" placeholder="PREMNATH"></div>
+        <div class="field cn-email"><label for="cn-replyto">Replies go to (optional)</label><input type="email" id="cn-replyto" placeholder="Leave empty to use the Gmail address"></div>
+        <div class="field cn-email"><label for="cn-secret">App password</label><input type="password" id="cn-secret" autocomplete="new-password" placeholder="16 letters from Google"></div>
+        <div class="field full cn-whatsapp hidden"><label for="cn-note">Note (optional)</label><input type="text" id="cn-note" placeholder="e.g. PREMNATH WhatsApp Business on Amar's phone"></div>
+      </div>
+      <p class="section-hint cn-email" style="margin-top:10px;">For Gmail: turn on 2-Step Verification, then <b>Google Account → Security → App passwords</b>, create one named “Ledger” and paste it here. It's stored encrypted and never shown again. An app password can read that mailbox too, so use a Gmail account just for sending invoices.</p>
+      <div class="btn-row">
+        <button class="btn btn-primary" id="saveConnBtn" type="button">Save connection</button>
+        <button class="btn btn-text hidden" id="cancelConnBtn" type="button">Cancel</button>
+        <span class="save-status" id="connStatus" aria-live="polite"></span>
+      </div>
     </div>
 
     <div class="card hidden" id="usersCard">

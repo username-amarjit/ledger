@@ -296,3 +296,9 @@ input[readonly]{background:var(--shell);}
 .qr-box svg{display:block;width:100%;height:auto;}
 .secret-key{font-size:12.5px;letter-spacing:0.04em;word-break:break-all;}
 .codes{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;line-height:1.8;background:var(--shell);border:1px solid var(--line);border-radius:5px;padding:10px 14px;columns:2;margin:10px 0;}
+
+/* Sending */
+.send-tabs{margin-bottom:14px;}
+.send-log{font-size:12.5px;color:var(--ink-soft);margin:4px 0 8px;padding-left:18px;line-height:1.6;}
+.badge.ok{background:#E4EADE;color:#3B5233;margin-left:0;}
+.err-text{color:var(--stamp-dark);}

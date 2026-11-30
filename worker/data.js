@@ -12,7 +12,7 @@
 // re-applied to the newer file; record versions turn a real clash into a
 // CONFLICT instead of a silent overwrite.
 import * as M from "../js/model.js";
-import { HttpError, str } from "./common.js";
+import { HttpError, str, requireKV } from "./common.js";
 import { listFiles, getBlobText, putFile } from "./github.js";
 import { legacyOwner, getUser, requireAdmin } from "./auth.js";
 
@@ -84,6 +84,8 @@ export function visibleDoc(path, doc, user, owner) {
       return { ...doc, templates: doc.templates.filter(see) };
     case "customers":
       return { ...doc, customers: doc.customers.filter(see) };
+    case "connections":
+      return { ...doc, connections: doc.connections.filter(see) };
     case "invoices": {
       const invoices = doc.invoices.filter(see);
       const snapshots = {};
@@ -101,6 +103,15 @@ export async function handleFiles(env) {
   return { files: (await listFiles(env)).map(({ path, sha }) => ({ path, sha })) };
 }
 
+// Connections as shown to users: plus whether a mailbox password is stored
+// (never the password itself).
+async function withSecretFlags(env, path, doc) {
+  if (path !== M.PATHS.connections) return doc;
+  const kv = requireKV(env);
+  const connections = await Promise.all(doc.connections.map(async (c) => ({ ...c, secretSet: c.type === "email" ? !!(await kv.get(`conn-secret:${c.id}`)) : false })));
+  return { ...doc, connections };
+}
+
 export async function handleDoc(env, user, url) {
   const path = url.searchParams.get("path") || "";
   if (!M.isDataPath(path)) throw new HttpError(400, "INVALID_PATH", "Unknown data file.");
@@ -108,10 +119,40 @@ export async function handleDoc(env, user, url) {
   try {
     const files = await listFiles(env);
     const { sha, doc } = await readDoc(env, files, path);
-    return { path, sha, doc: visibleDoc(path, doc, user, owner) };
+    return { path, sha, doc: await withSecretFlags(env, path, visibleDoc(path, doc, user, owner)) };
   } catch (e) {
     throw toHttp(e, user, owner);
   }
+}
+
+// For send.js: the current version of a file, as the server sees it (unfiltered).
+export async function loadDoc(env, path) {
+  const files = await listFiles(env);
+  return { files, ...(await readDoc(env, files, path)) };
+}
+
+// Appends to an invoice's send log and commits it. The log is server-managed
+// and doesn't change the invoice's version, so nobody editing it gets a conflict.
+export async function recordSend(env, user, path, invoiceId, entry, message) {
+  const owner = legacyOwner(env);
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const { sha, doc: current } = await loadDoc(env, path);
+    const doc = structuredClone(current);
+    const idx = doc.invoices.findIndex((i) => i.id === invoiceId);
+    if (idx < 0) throw new HttpError(409, "CONFLICT", "The invoice was deleted meanwhile; the send couldn't be recorded.");
+    const inv = doc.invoices[idx];
+    if (!M.canSee(user, inv, owner)) throw forbidden();
+    doc.invoices[idx] = { ...inv, sends: [...(Array.isArray(inv.sends) ? inv.sends : []), entry].slice(-50) };
+    try {
+      const written = await putFile(env, user, path, M.serializeDoc(doc), sha, message);
+      cachePut(`${path}@${written.sha}`, doc);
+      return { path, sha: written.sha, prevSha: sha, commit: written.commit, record: doc.invoices[idx] };
+    } catch (e) {
+      if (e.code === "STALE") continue;
+      throw e;
+    }
+  }
+  throw new HttpError(409, "BUSY", "The data kept changing; the send couldn't be recorded.");
 }
 
 // ------------------------------------------------------------ numbering
@@ -146,10 +187,10 @@ export async function handleNextNumber(env, user, body) {
 
 // ------------------------------------------------------------ operations
 
-const SAVE_LIST = { "template.save": "templates", "customer.save": "customers" };
-const DELETE_LIST = { "template.delete": "templates", "customer.delete": "customers" };
+const SAVE_LIST = { "template.save": "templates", "customer.save": "customers", "connection.save": "connections" };
+const DELETE_LIST = { "template.delete": "templates", "customer.delete": "customers", "connection.delete": "connections" };
 const INVOICE_COMMANDS = new Set(["invoice.delete", "invoice.restore", "invoice.purge"]);
-const SHARE_KINDS = { template: ["templates", M.PATHS.templates], customer: ["customers", M.PATHS.customers], invoice: ["invoices", null] };
+const SHARE_KINDS = { template: ["templates", M.PATHS.templates], customer: ["customers", M.PATHS.customers], connection: ["connections", M.PATHS.connections], invoice: ["invoices", null] };
 
 // The client's record minus server-managed fields, plus the server's values.
 function withManaged(record, existing, user, owner, extra = {}) {
@@ -205,7 +246,8 @@ function invoiceInfo(snap, settings) {
   return { templateLabel: snap ? snap.label : "", currency: snap ? snap.currency : "₹", locale: settings.locale, dateFormat: settings.dateFormat };
 }
 
-const recordLabel = (kind, r) => (kind === "invoice" ? `invoice ${r.number}` : kind === "template" ? `${r.label} template` : `customer ${r.name}`);
+const recordLabel = (kind, r) =>
+  kind === "invoice" ? `invoice ${r.number}` : kind === "template" ? `${r.label} template` : kind === "connection" ? `connection ${r.name}` : `customer ${r.name}`;
 
 async function applyShare(env, user, doc, op, owner) {
   requireAdmin(user);
@@ -235,6 +277,16 @@ async function applyShare(env, user, doc, op, owner) {
   return { res: { doc, record: doc[listKey][idx] }, message, unchanged: !added.length && !removed.length };
 }
 
+// SECURITY: a connection record is public within Ledger and lands in Git, so
+// only these fields are kept (never a password; that lives encrypted in KV).
+function connectionFields(r = {}) {
+  const e = r.email || {};
+  const out = { id: str(r.id, 100), type: r.type === "whatsapp" ? "whatsapp" : "email", name: str(r.name, 80) };
+  if (out.type === "email") out.email = { address: str(e.address, 200).toLowerCase(), fromName: str(e.fromName, 100), replyTo: str(e.replyTo, 200).toLowerCase() };
+  else out.whatsapp = { note: str((r.whatsapp || {}).note, 200) };
+  return out;
+}
+
 // Applies one operation to a fresh copy of the current file.
 async function applyToDoc(env, user, files, path, doc, op, owner, ctx) {
   if (op.type === "share") return applyShare(env, user, doc, op, owner);
@@ -246,7 +298,8 @@ async function applyToDoc(env, user, files, path, doc, op, owner, ctx) {
   if (SAVE_LIST[op.type]) {
     const list = doc[SAVE_LIST[op.type]];
     const existing = guardExisting(list, op.record && op.record.id, user, owner);
-    const next = { type: op.type, baseVersion: op.baseVersion, record: withManaged(op.record, existing, user, owner) };
+    const record = op.type === "connection.save" ? connectionFields(op.record) : op.record;
+    const next = { type: op.type, baseVersion: op.baseVersion, record: withManaged(record, existing, user, owner) };
     const res = M.applyOp(doc, next, ctx);
     return { res, message: M.commitMessage(next, res) };
   }
@@ -330,15 +383,17 @@ export async function handleOp(env, user, body) {
         // lost response) shows up as "changed by me" with identical content.
         const current = e.details && e.details.current;
         if (e.code === "CONFLICT" && current && current.updatedBy === user.id && op.record && M.sameContent(current, op.record)) {
-          return { path, sha: cur.sha, prevSha: cur.sha, commit: null, alreadySaved: true, record: current, doc: visibleDoc(path, cur.doc, user, owner) };
+          return { path, sha: cur.sha, prevSha: cur.sha, commit: null, alreadySaved: true, record: current, doc: await withSecretFlags(env, path, visibleDoc(path, cur.doc, user, owner)) };
         }
         throw e;
       }
-      if (out.unchanged) return { path, sha: cur.sha, prevSha: cur.sha, commit: null, record: out.res.record, doc: visibleDoc(path, cur.doc, user, owner) };
+      if (out.unchanged) return { path, sha: cur.sha, prevSha: cur.sha, commit: null, record: out.res.record, doc: await withSecretFlags(env, path, visibleDoc(path, cur.doc, user, owner)) };
       try {
         const text = M.serializeDoc(out.res.doc);
         const written = await putFile(env, user, path, text, cur.sha, out.message);
         cachePut(`${path}@${written.sha}`, out.res.doc);
+        // A deleted connection's mailbox password goes too.
+        if (op.type === "connection.delete") await requireKV(env).delete(`conn-secret:${op.id}`);
         return {
           path,
           sha: written.sha,
@@ -346,7 +401,7 @@ export async function handleOp(env, user, body) {
           commit: written.commit,
           record: out.res.record && M.canSee(user, out.res.record, owner) ? out.res.record : null,
           renumbered: out.renumbered || null,
-          doc: visibleDoc(path, out.res.doc, user, owner),
+          doc: await withSecretFlags(env, path, visibleDoc(path, out.res.doc, user, owner)),
         };
       } catch (e) {
         if (e.code === "STALE") continue; // someone else committed; re-apply to the newer file

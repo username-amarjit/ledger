@@ -19,6 +19,9 @@ importScripts("../vendor/nunjucks.min.js", "filters.js");
   var options = { currency: "₹", locale: "en-IN", dateFormat: "DD/MM/YYYY" };
   var env = new nunjucks.Environment(null, { autoescape: true });
   LedgerFilters.register(env, nunjucks, function () { return options; });
+  // Plain text (email subject/body, WhatsApp message): nothing is HTML-escaped.
+  var textEnv = new nunjucks.Environment(null, { autoescape: false });
+  LedgerFilters.register(textEnv, nunjucks, function () { return options; });
 
   ["fetch", "XMLHttpRequest", "WebSocket", "EventSource", "importScripts", "Worker", "SharedWorker",
     "indexedDB", "caches", "BroadcastChannel", "WebTransport"].forEach(function (name) {
@@ -38,7 +41,7 @@ importScripts("../vendor/nunjucks.min.js", "filters.js");
     if (m.type !== "render") return;
     options = m.options || options;
     try {
-      var html = env.renderString(String(m.layout || ""), m.context || {});
+      var html = (m.text ? textEnv : env).renderString(String(m.layout || ""), m.context || {});
       scope.postMessage({ id: m.id, ok: true, html: String(html) });
     } catch (err) {
       scope.postMessage({ id: m.id, ok: false, error: describe(err) });

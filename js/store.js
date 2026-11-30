@@ -243,10 +243,10 @@ export function createStore({ apiBase, fetchImpl = (...a) => globalThis.fetch(..
     return changed;
   }
 
-  async function reloadFile(path) {
+  async function reloadFile(path, force = false) {
     const entry = (await listFiles()).find((f) => f.path === path);
     if (!entry) files.delete(path);
-    else if (!files.has(path) || files.get(path).sha !== entry.sha) await fetchFile(path);
+    else if (force || !files.has(path) || files.get(path).sha !== entry.sha) await fetchFile(path);
     reindex();
   }
 
@@ -343,6 +343,8 @@ export function createStore({ apiBase, fetchImpl = (...a) => globalThis.fetch(..
   const template = (id) => templates().find((t) => t.id === id) || null;
   const customers = () => [...((files.get(M.PATHS.customers) || {}).doc?.customers || [])].sort(byText("name"));
   const customer = (id) => customers().find((c) => c.id === id) || null;
+  const connections = () => [...((files.get(M.PATHS.connections) || {}).doc?.connections || [])].sort(byText("name"));
+  const connection = (id) => connections().find((c) => c.id === id) || null;
 
   function invoices({ deleted = false, all = false } = {}) {
     const out = [];
@@ -431,9 +433,51 @@ export function createStore({ apiBase, fetchImpl = (...a) => globalThis.fetch(..
 
   // Admin: who else may see (and use) a record.
   function share(kind, id, sharedWith) {
-    const path = kind === "template" ? M.PATHS.templates : kind === "customer" ? M.PATHS.customers : invoiceLoc.get(id);
+    const fixed = { template: M.PATHS.templates, customer: M.PATHS.customers, connection: M.PATHS.connections };
+    const path = fixed[kind] || invoiceLoc.get(id);
     if (!path) return Promise.reject(new M.LedgerError("CONFLICT", "This record no longer exists.", { kind: "deleted", current: null, entity: kind }));
     return mutate(path, { type: "share", kind, id, sharedWith: [...sharedWith] });
+  }
+
+  // ---- connections (where invoices are sent from)
+  const saveConnection = (record, baseVersion) => mutate(M.PATHS.connections, { type: "connection.save", record, baseVersion });
+  const deleteConnection = (id, baseVersion) => mutate(M.PATHS.connections, { type: "connection.delete", id, baseVersion });
+  async function setConnectionSecret(id, secret) {
+    await request("POST", "/api/connections/secret", { body: { id, secret } });
+    await reloadFile(M.PATHS.connections, true);
+    emit("data", { paths: [M.PATHS.connections], source: "local" });
+  }
+  const testConnection = (id, to) => request("POST", "/api/connections/test", { body: { id, to } });
+
+  // ---- sending (the PDF passes through the Worker; it is never stored)
+  async function sendEmail({ invoiceId, connectionId, to, cc, subject, text, pdf, fileName }) {
+    const path = invoiceLoc.get(invoiceId);
+    if (!path) throw new M.LedgerError("CONFLICT", "This invoice no longer exists.");
+    status("saving");
+    try {
+      const out = await request("POST", "/api/send/email", { body: { path, invoiceId, connectionId, to, cc, subject, text, pdf: await blobToBase64(pdf), fileName } });
+      await afterSend(path, out);
+      return out;
+    } catch (e) {
+      reportError(e);
+      throw e;
+    }
+  }
+  async function logWhatsApp({ invoiceId, connectionId, to }) {
+    const path = invoiceLoc.get(invoiceId);
+    if (!path) throw new M.LedgerError("CONFLICT", "This invoice no longer exists.");
+    const out = await request("POST", "/api/send/log", { body: { path, invoiceId, connectionId, to, channel: "whatsapp" } });
+    await afterSend(path, out);
+    return out;
+  }
+  async function afterSend(path, out) {
+    try {
+      await reloadFile(path);
+      emit("data", { paths: [path], source: "local" });
+    } catch {
+      /* the next refresh picks it up */
+    }
+    status("saved", { commit: out.commit || null });
   }
 
   // First run on an empty data repository (admin).
@@ -483,6 +527,8 @@ export function createStore({ apiBase, fetchImpl = (...a) => globalThis.fetch(..
     template,
     customers,
     customer,
+    connections,
+    connection,
     invoices,
     invoice,
     snapshotOf,
@@ -504,8 +550,24 @@ export function createStore({ apiBase, fetchImpl = (...a) => globalThis.fetch(..
     restoreInvoice: invoiceCommand("invoice.restore"),
     purgeInvoice: invoiceCommand("invoice.purge"),
     share,
+    saveConnection,
+    deleteConnection,
+    setConnectionSecret,
+    testConnection,
+    sendEmail,
+    logWhatsApp,
     setupRepository,
   };
+}
+
+// Blob → base64 (no "data:" prefix), for the email attachment.
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ""));
+    r.onerror = () => reject(new M.LedgerError("PDF_FAILED", "Couldn't read the PDF."));
+    r.readAsDataURL(blob);
+  });
 }
 
 // ---------------------------------------------------------------- passkeys (browser side)
