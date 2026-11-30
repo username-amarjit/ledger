@@ -369,6 +369,7 @@ Cost: **₹0**.
 | Wrangler: "Required Worker name missing" | Run the command inside the `worker` folder, where `wrangler.toml` is. |
 | `git push` rejected: "refusing to allow a Personal Access Token to create or update workflow … without `workflow` scope" | The token Git uses can't change `.github/workflows/`. Use a token with the **workflow** scope (classic) or **Workflows: Read and write** (fine-grained), or sign in to Git through the browser. Don't add this permission to the Worker's token. |
 | Actions: "Get Pages site failed … Not Found" | Pages isn't switched on: app repository → **Settings → Pages → Source: GitHub Actions**, then re-run the workflow. |
+| "Server is not configured: GITHUB_TOKEN is missing" | In `worker/` run exactly `npx wrangler secret put GITHUB_TOKEN` and paste the token only at the *"Enter a secret value"* prompt. If you pasted the token as the secret's name (`npx wrangler secret list` shows a `github_pat_…` name), delete that secret and regenerate the token, because names aren't hidden. |
 | Sign-in: "USERS secret is missing or invalid JSON" | The `USERS` value isn't one complete line of JSON (often only part of it was pasted). Run `node hash-password.mjs` in `worker/` and let it save. |
 | "The data repository … is public" | Make `ledger-data` private (its **Settings → General → Danger Zone → Change visibility**), then *Try again*. |
 | "Ledger's files must be inside a folder named data" | Move the files in `ledger-data` into `data/` (see [migration step 3](#moving-from-the-old-ledger-migration)). |

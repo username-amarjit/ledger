@@ -263,8 +263,9 @@ async function handleLogin(request, env) {
 // ------------------------------------------------------------ GitHub
 
 function repoBase(env) {
-  if (!env.GITHUB_TOKEN || !env.GITHUB_OWNER || !env.GITHUB_REPO) {
-    throw new HttpError(500, "CONFIG_ERROR", "Server is not configured: GitHub settings are missing.");
+  const missing = ["GITHUB_TOKEN", "GITHUB_OWNER", "GITHUB_REPO"].filter((k) => !env[k]);
+  if (missing.length) {
+    throw new HttpError(500, "CONFIG_ERROR", `Server is not configured: ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} missing.`);
   }
   const api = (env.GITHUB_API || "https://api.github.com").replace(/\/+$/, "");
   return `${api}/repos/${encodeURIComponent(env.GITHUB_OWNER)}/${encodeURIComponent(env.GITHUB_REPO)}`;
