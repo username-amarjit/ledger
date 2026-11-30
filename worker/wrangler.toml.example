@@ -1,0 +1,41 @@
+# Ledger API — Cloudflare Worker configuration.
+#
+# 1. Copy this file to wrangler.toml (gitignored) and fill in the values below.
+#    Nothing in this file is secret.
+# 2. Secrets are stored in Cloudflare, never in files:
+#      npx wrangler secret put GITHUB_TOKEN   # fine-grained PAT, data repo only, Contents: read & write
+#      npx wrangler secret put USERS          # JSON from worker/hash-password.mjs
+# 3. Deploy: npx wrangler deploy
+
+name = "ledger-api"
+main = "worker.js"
+compatibility_date = "2025-09-01"
+
+[vars]
+# Owner and name of the PRIVATE data repository.
+GITHUB_OWNER = "your-github-username"
+GITHUB_REPO = "ledger-data"
+GITHUB_BRANCH = "main"
+# Exact origin of the GitHub Pages site (scheme + host, no path).
+# Several origins may be listed, comma-separated (e.g. add http://localhost:8080 for local testing).
+ALLOWED_ORIGINS = "https://your-github-username.github.io"
+# Session lifetime: normal sign-in / "Keep me signed in on this device".
+SESSION_TTL_HOURS = "12"
+REMEMBER_TTL_DAYS = "30"
+
+# Sessions store. Create it with:  npx wrangler kv namespace create SESSIONS
+[[kv_namespaces]]
+binding = "SESSIONS"
+id = "paste-the-id-printed-by-wrangler"
+
+# Brute-force protection for sign-in (per IP and per username, per Cloudflare location).
+[[ratelimits]]
+name = "LOGIN_LIMITER"
+namespace_id = "1001"
+simple = { limit = 5, period = 60 }
+
+# General API throttle per user (protects the GitHub API quota from runaway clients).
+[[ratelimits]]
+name = "API_LIMITER"
+namespace_id = "1002"
+simple = { limit = 300, period = 60 }

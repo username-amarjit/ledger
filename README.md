@@ -1,0 +1,405 @@
+# Ledger
+
+A small invoice app for two trusted users. The app is a static site on **GitHub Pages**, data is plain JSON in a **private GitHub repository** (every save is a Git commit), and a tiny **Cloudflare Worker** handles sign-in and holds the GitHub credential so it never reaches the browser.
+
+Templates use Jinja-style (Nunjucks) designs, invoices are rendered on demand, and PDFs are generated on your device and downloaded — they are never stored.
+
+---
+
+## Contents
+
+1. [How it works](#how-it-works)
+2. [What you need](#what-you-need)
+3. [Setting up a new installation](#setting-up-a-new-installation)
+4. [Moving from the old Ledger (migration)](#moving-from-the-old-ledger-migration)
+5. [Secrets and settings reference](#secrets-and-settings-reference)
+6. [Users: add, remove, change password](#users-add-remove-change-password)
+7. [Data files](#data-files)
+8. [How invoice templates work](#how-invoice-templates-work)
+9. [How custom fields work](#how-custom-fields-work)
+10. [Saving, commits and conflicts](#saving-commits-and-conflicts)
+11. [Backup and recovery using Git](#backup-and-recovery-using-git)
+12. [Local development and tests](#local-development-and-tests)
+13. [Deploying updates](#deploying-updates)
+14. [Security notes](#security-notes)
+15. [Free-tier limits](#free-tier-limits)
+16. [Troubleshooting](#troubleshooting)
+17. [Project structure](#project-structure)
+
+---
+
+## How it works
+
+```
+ Browser (2 users)                       Cloudflare (free)                    GitHub
+┌──────────────────────────────┐ HTTPS  ┌─────────────────────────────┐    ┌──────────────────────────┐
+│ GitHub Pages  (this repo)    │ Bearer │ Worker "ledger-api"         │PAT │ ledger-data  (PRIVATE)   │
+│  index.html, js/, styles     │───────▶│  sign-in, sessions (KV)     │───▶│  data/settings.json      │
+│  store.js   — data layer     │        │  read/write data files only │    │  data/templates.json     │
+│  render worker — Nunjucks    │◀───────│  commit author = signed-in  │◀───│  data/customers.json     │
+│  sandboxed preview, PDF      │  JSON  │  user; GitHub token secret  │    │  data/invoices/<FY>.json │
+└──────────────────────────────┘        └─────────────────────────────┘    └──────────────────────────┘
+```
+
+- **Two repositories.** This one (the app — can be public) and a separate **private** data repository. GitHub Pages sites are always public, so business data must never live in the Pages repository.
+- **The Worker is the only server piece.** It checks the password, keeps sessions, and forwards reads/writes of the data files to GitHub using a token that only it knows. It has no business logic.
+- **Every save is one commit** with a readable message (`Create invoice 332`, `Add customer S.E.W Pvt. Ltd.`, `Update PREMNATH template` …) authored by the user who saved. Git history is the audit trail and the backup.
+- **No silent overwrites.** A write only succeeds if the file on GitHub is exactly the version the app last read. If someone else changed the *same* record meanwhile you get a conflict dialog; if they changed a *different* record the app merges automatically.
+- **Old invoices never change.** When an invoice is first saved, the template's details and design are frozen into it. Later edits to the template, customer, GSTIN, bank details or layout don't alter issued invoices.
+- **Templates are isolated.** Designs run in a background worker and are displayed in a sandboxed frame where scripts can't run, so a design can't reach your session or break the app.
+
+## What you need
+
+- A **GitHub** account (the free plan is fine).
+- A **Cloudflare** account (free plan): <https://dash.cloudflare.com/sign-up>.
+- **Node.js 20 or newer** on your computer (for the Cloudflare CLI, the password tool and the migration tool): <https://nodejs.org>.
+- About 30 minutes.
+
+## Setting up a new installation
+
+Throughout, replace `YOUR-GITHUB-USERNAME` with your GitHub username.
+
+### 1. Create the two repositories
+
+1. **App repository** — create a new repository named `ledger` (public is recommended; it contains no data and no secrets) and push the contents of this folder to its `main` branch.
+2. **Data repository** — create a new repository named `ledger-data`, set it to **Private**, and tick **"Add a README file"** (this creates the `main` branch). Leave it otherwise empty.
+
+### 2. Create the GitHub access token for the Worker
+
+The token lets the Worker read and write **only** the data repository.
+
+1. GitHub → your avatar → **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
+2. **Token name:** `ledger-worker`. **Expiration:** 1 year (put a reminder in your calendar to rotate it).
+3. **Resource owner:** you. **Repository access:** *Only select repositories* → `ledger-data`.
+4. **Permissions → Repository permissions → Contents: Read and write.** (Metadata: Read-only is added automatically.) Nothing else.
+5. Generate and copy the token. You'll paste it in step 3; don't save it anywhere else.
+
+### 3. Deploy the Worker (Cloudflare)
+
+In a terminal, from this folder:
+
+```bash
+cd worker
+npx wrangler login                          # opens the browser to authorise Wrangler
+npx wrangler kv namespace create SESSIONS   # prints an id = "…"; copy it
+cp wrangler.toml.example wrangler.toml      # Windows: copy wrangler.toml.example wrangler.toml
+```
+
+Edit `worker/wrangler.toml`:
+
+| Setting | Value |
+|---|---|
+| `GITHUB_OWNER` | `YOUR-GITHUB-USERNAME` |
+| `GITHUB_REPO` | `ledger-data` |
+| `ALLOWED_ORIGINS` | `https://YOUR-GITHUB-USERNAME.github.io` (no path, no trailing slash) |
+| `[[kv_namespaces]] id` | the id printed above |
+
+Then store the secrets (you'll be prompted to paste each value) and deploy:
+
+```bash
+npx wrangler secret put GITHUB_TOKEN        # paste the token from step 2
+node hash-password.mjs amar "Amar" amar@example.com     # repeat for each user, see step 4
+npx wrangler secret put USERS               # paste the combined USERS JSON
+npx wrangler deploy                          # prints https://ledger-api.<something>.workers.dev
+```
+
+Open `https://ledger-api.<something>.workers.dev/api/health` — it should show `{"ok":true,"service":"ledger-api"}`.
+
+`wrangler.toml` contains no secrets but is git-ignored because it's specific to your installation; keep a copy somewhere safe.
+
+### 4. Create the two users
+
+For each person run (from the `worker` folder):
+
+```bash
+node hash-password.mjs <username> "<Display Name>" [email]
+```
+
+It asks for the password twice (hidden; at least 12 characters — four random words work well) and prints a line such as:
+
+```
+"amar":{"name":"Amar","email":"amar@example.com","hash":"pbkdf2-sha256$30000$…$…"}
+```
+
+Combine the lines for both users into one JSON object and store it as the `USERS` secret:
+
+```json
+{"amar":{"name":"Amar","email":"amar@example.com","hash":"pbkdf2-sha256$30000$…"},
+ "priya":{"name":"Priya","email":"priya@example.com","hash":"pbkdf2-sha256$30000$…"}}
+```
+
+```bash
+npx wrangler secret put USERS
+```
+
+The `email` is used as the Git commit author; use the email of your GitHub account if you want commits linked to your profile (optional).
+
+### 5. Publish the app on GitHub Pages
+
+In the **`ledger`** repository on GitHub:
+
+1. **Settings → Pages → Build and deployment → Source: GitHub Actions.**
+2. **Settings → Secrets and variables → Actions → Variables → New repository variable**: name `LEDGER_API_URL`, value `https://ledger-api.<something>.workers.dev` (from step 3, no trailing slash).
+3. **Actions → Deploy to GitHub Pages → Run workflow** (or push any commit to `main`).
+
+The workflow runs the tests, copies only the app files, writes your API URL into `config.js` and the Content-Security-Policy, and publishes to `https://YOUR-GITHUB-USERNAME.github.io/ledger/`.
+
+### 6. First sign-in
+
+Open the site, sign in, and you'll see **"Set up your data repository"**:
+
+- **New user:** click *Set up data repository* (optionally with the PREMNATH starter template). Ledger creates `data/settings.json` and `data/templates.json` with a commit each.
+- **Coming from the old Ledger:** don't click it — follow [the migration](#moving-from-the-old-ledger-migration) first.
+
+### 7. Check everything works
+
+- [ ] Both users can sign in; a wrong password is refused.
+- [ ] Add a customer → a commit `Add customer …` appears in `ledger-data` on GitHub.
+- [ ] Create and save an invoice → commit `Create invoice …`; the file `data/invoices/<year>.json` appears.
+- [ ] Download PDF and Print both work; nothing new appears in the repository.
+- [ ] Open the app on a second device, sign in as the other user, and see the same data.
+- [ ] Log out → the sign-in screen returns.
+
+## Moving from the old Ledger (migration)
+
+The old single-file app stored everything as one JSON blob — in Supabase (table `app_data`, column `data`) or in the browser (`localStorage["invoice-app-data-v2"]`).
+
+1. **Export the old data** (leave the old app untouched until you've verified the new one):
+   - *Supabase:* Dashboard → SQL Editor → run `select user_id, data from app_data;` → copy the result as JSON (or click the `data` cell and copy its value) and save it as `old-data.json`.
+   - *Browser (local mode):* open the old app, press F12 → Console → `copy(localStorage.getItem('invoice-app-data-v2'))` → paste into a file `old-data.json`.
+2. **Convert** (from this folder):
+   ```bash
+   node tools/migrate-from-v2.mjs old-data.json --dry-run     # shows what will be imported
+   node tools/migrate-from-v2.mjs old-data.json --out migration
+   ```
+   Several files can be given at once (they're merged by record id). The tool keeps all ids, keeps your **templates' designs exactly as they are** (including your own PREMNATH edits), splits invoices into financial-year files, freezes each invoice against its template as it is today, and reports anything odd (duplicate invoice numbers, invoices whose template was deleted, missing dates).
+3. **Commit the result** to the private `ledger-data` repository — either with Git:
+   ```bash
+   git clone https://github.com/YOUR-GITHUB-USERNAME/ledger-data.git
+   cp -r migration/data ledger-data/        # Windows: xcopy /E /I migration\data ledger-data\data
+   cd ledger-data && git add data && git commit -m "Import data from Ledger v2" && git push
+   ```
+   or on GitHub: *Add file → Upload files* and drag the `data` folder in.
+4. **Delete** `old-data.json` and the `migration` folder from your computer (they contain customer data; both names are git-ignored).
+5. Sign in to the new app and check templates, customers, history and a few PDFs.
+6. When you're satisfied, pause or delete the old Supabase project.
+
+> The old app kept no template history, so migrated invoices are frozen against each template **as it is at migration time**.
+
+## Secrets and settings reference
+
+| Name | Where | Secret? | Purpose |
+|---|---|---|---|
+| `GITHUB_TOKEN` | Cloudflare Worker secret | **Yes** | Fine-grained token: `ledger-data` only, Contents read & write |
+| `USERS` | Cloudflare Worker secret | **Yes** | Usernames, display names, emails, password hashes |
+| `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_BRANCH` | `worker/wrangler.toml` | No | Which repository holds the data |
+| `ALLOWED_ORIGINS` | `worker/wrangler.toml` | No | Site(s) allowed to call the API, e.g. `https://you.github.io` |
+| `SESSION_TTL_HOURS` / `REMEMBER_TTL_DAYS` | `worker/wrangler.toml` | No | Session length (12 h / 30 days with "Keep me signed in") |
+| `SESSIONS` (KV) | `worker/wrangler.toml` | No | Session store |
+| `LOGIN_LIMITER`, `API_LIMITER` | `worker/wrangler.toml` | No | Sign-in brute-force protection, API throttle |
+| `LEDGER_API_URL` | App repo → Actions **variable** | No | Worker URL written into `config.js` + CSP |
+
+Nothing secret is stored in either repository, in the app's JavaScript, or in the browser. The browser only keeps a random session token (in `sessionStorage`, or `localStorage` if "Keep me signed in on this device" is ticked).
+
+**Rotating the GitHub token** (yearly, or if it may have leaked): create a new token as in step 2, run `npx wrangler secret put GITHUB_TOKEN` in `worker/`, then delete the old token on GitHub. No redeploy needed. If the token expires, the app shows *"The server's GitHub token is invalid or expired"* and nothing is saved until it's replaced.
+
+## Users: add, remove, change password
+
+All three are edits to the `USERS` secret — no redeploy:
+
+- **Add a user / change a password:** run `node worker/hash-password.mjs <username> "<Name>" [email]`, put the printed entry into your USERS JSON (replace the old entry when changing a password), then `npx wrangler secret put USERS`.
+- **Remove a user:** delete their entry and run `npx wrangler secret put USERS`.
+
+Changing a password or removing a user **immediately ends that user's existing sessions** on every device. To sign everyone out (e.g. a lost phone), change that user's password.
+
+Keep your own copy of the USERS JSON somewhere private (Cloudflare won't show secrets again). The hashes aren't passwords, but treat them as sensitive.
+
+## Data files
+
+All data lives in the private `ledger-data` repository:
+
+```
+data/settings.json            locale (en-IN), date format (DD/MM/YYYY), financial-year start month (4 = April)
+data/templates.json           business templates (details, numbering, custom fields, design)
+data/customers.json           saved customers
+data/invoices/2025-26.json    invoices dated in that financial year, plus the frozen
+data/invoices/2026-27.json    template snapshots those invoices use
+```
+
+- Every record has a stable `id`, a `version` (increases on each change), and `createdAt/By`, `updatedAt/By`.
+- Deleted invoices stay in the file with `deletedAt` set (they appear in *Recently deleted*). *Delete forever* removes them from the file; they remain in Git history.
+- Each invoice file also holds a `snapshots` map: the frozen copies of template details + design that its invoices were issued with. Identical copies are stored once.
+- `fiscalYearStartMonth` decides how invoices are split into files; set it once and don't change it afterwards.
+- PDFs are never stored anywhere.
+
+You *can* edit these files on GitHub (for example to fix a typo or restore an old version) as long as the result is valid JSON. If a file is broken, the app refuses to load and tells you which file — nothing is overwritten. Avoid editing the data files directly while someone is actively saving in the app (the app will just report a conflict if you do).
+
+## How invoice templates work
+
+A **template** is a business identity: name, address, phone, email, GSTIN, currency, number prefix, default tax rate, payment days, bank details, terms, custom fields, and an **invoice design** written in Jinja-style **Nunjucks** markup. The *Templates* tab shows a live preview with sample data while you edit.
+
+**Variables** (unchanged from the original app):
+
+| Variable | Contents |
+|---|---|
+| `business.name`, `.address`, `.phone`, `.email`, `.taxid`, `.initials` | From the template |
+| `client.name`, `.address`, `.email`, `.taxid` | From the invoice's *Bill to* |
+| `invoice.number`, `.date`, `.period`, `.duedate` | Invoice details |
+| `items` — loop with `{% for item in items %}` | `item.code`, `item.name`, `item.qty`, `item.rate`, `item.tax`; `{{ loop.index }}` for S.No. |
+| `totals.subtotal`, `totals.tax`, `totals.grand` | Calculated (line amount = qty × rate; tax per line) |
+| `custom.<key>` | Custom fields (see below) |
+| `currency`, `bank`, `terms`, `notes` | Template / invoice values |
+
+**Filters:** `money` (₹1,00,000.00), `date` (30/11/2026; `date('D MMM YYYY')` for other formats — tokens `DD D MM M MMM MMMM YYYY YY`), `nl2br` (line breaks), `rupees` and `paise` (split an amount into Rs. and P. columns), and Nunjucks' `default('…')`.
+
+Example:
+
+```html
+<div>{{ business.name }} — GSTIN {{ business.taxid | default('—') }}</div>
+{% for item in items %}
+  <div>{{ loop.index }}. {{ item.code }} {{ item.name }}: {{ (item.qty * item.rate) | money }}</div>
+{% endfor %}
+<b>Total {{ totals.grand | rupees }}.{{ totals.grand | paise }}</b>
+```
+
+**Starting designs.** *Start from a built-in design* offers **Default**, **PREMNATH (Bill / Cash Memo)** and **Classic (bordered GST style)**. Choosing one copies its markup into the form; edit freely after that. The built-in PREMNATH design shows the business GSTN under the address and the customer's GSTIN on the second "M/S." line when they're filled in.
+
+**Styling.** Designs can use inline styles, `<style>` blocks, and the original `.pv-*` classes (defined in `invoice.css`). Images (e.g. a logo) should be embedded as `data:` URLs. The invoice page is rendered at a fixed width (the same width as the original desktop preview), so the preview, the PDF and every device look the same; printing reflows to the paper width.
+
+**Safety.** Scripts and event handlers in a design never run, values are escaped automatically, and a design that takes longer than 3 seconds to render (e.g. an endless loop) is stopped. Don't use `| safe` on customer-entered values.
+
+**History stays fixed.** Saving an invoice freezes the template's current details and design into it. When you reopen an old invoice after changing its template, the editor says *"The template has changed since"* and offers **Update to current template** — nothing changes unless you click it and save.
+
+**Deleting a template** hides it from new invoices; existing invoices keep rendering from their frozen copy.
+
+## How custom fields work
+
+Custom fields add anything the built-in fields don't cover (PO number, Account No., IFSC, "Deals In", signature name…).
+
+- **Fixed** fields are filled in once on the template and appear on every invoice from it (PREMNATH uses `deals_in`, `account_no`, `ifsc`, `signature`).
+- **Per invoice** fields appear under *Additional details* in the invoice editor and are filled in each time.
+- Each field gets a **key** from its label when it's created (e.g. "PO Number" → `po_number`). Use it in the design as `{{ custom.po_number }}`. Renaming the label later keeps the key, so designs keep working.
+- Removing a field makes `custom.<key>` blank in new invoices; existing invoices keep their own copy.
+- In the template preview, empty fields show "Sample <label>" so you can see where they appear.
+
+## Saving, commits and conflicts
+
+The pill at the top shows the state: **Loading… · Up to date · Saving… · Saved · Conflict detected · Offline · Sign-in required · Save failed**. A save only says *Saved to GitHub* (with a link to the commit) after the commit really exists. Save buttons are disabled while a save is running.
+
+**Unsaved work.** While you edit an invoice or a template, a *draft* is kept on this device. After an accidental refresh or crash you'll see *"Unsaved invoice on this device — Resume / Discard"*. Drafts are clearly marked as not saved, never overwrite GitHub data, and are deleted when you save, discard, or log out.
+
+**Two people editing at once.**
+- *Different records* (e.g. Amar edits invoice 330, Priya edits 331): both saves succeed; the app merges automatically.
+- *The same record:* the second save is stopped with **Conflict detected**, showing *your version* and *their version* side by side. Choose **Keep editing**, **Discard mine — load theirs**, or **Save mine over theirs**. Nothing is lost either way: the other version stays in Git history.
+- *Same invoice number:* if someone takes the number you're using a moment before you save, you'll see *"Invoice number 333 is already used … Use 334?"*.
+- The app also checks for changes when you return to the tab and every 2 minutes, and tells you if the invoice you have open was changed by someone else. **Refresh** checks immediately.
+
+**Offline / errors.** If the network, GitHub or your session fails during a save, nothing is reported as saved, your edits stay on screen, and the message says what happened. If an answer was lost after GitHub committed the change, the app detects that and reports it as saved (pressing Save again never creates a duplicate).
+
+**Invoice numbers** continue from the highest number used by that template (keeping zero-padding, e.g. `INV-009 → INV-010`, `332 → 333`). Within a financial year a template can't reuse a number (including invoices in *Recently deleted*). *Delete forever* frees the number.
+
+## Backup and recovery using Git
+
+The `ledger-data` repository **is** the backup: every save is a commit, and nothing is ever lost from Git history.
+
+- **See what changed:** open `ledger-data` on GitHub → *Commits*. Each commit names the action, the user and (for invoices) template, customer, date and total.
+- **Look at an old version of a file:** open the file → *History* → pick a commit → *View file*.
+- **Restore a file (GitHub website):** in that old version click *Raw*, copy everything, open the current file, click the pencil (Edit), replace the content, and *Commit changes* with a message like `Restore customers.json from <date>`.
+- **Restore a file (Git):**
+  ```bash
+  git clone https://github.com/YOUR-GITHUB-USERNAME/ledger-data.git && cd ledger-data
+  git log --oneline -- data/customers.json          # find the good commit
+  git checkout <commit> -- data/customers.json
+  git commit -m "Restore customers.json" && git push
+  ```
+- **Recover a permanently deleted invoice:** find the `Permanently delete invoice …` commit, copy that invoice's JSON object (and its snapshot, if missing) from the previous version of the year file back into the current file, and commit.
+- **Extra safety copy:** occasionally run `git clone --mirror` of `ledger-data` to a drive you trust, or use *Code → Download ZIP*.
+
+If the app ever says *"A data file can't be read"*, nothing has been changed — restore the last good version of that file as above and click *Try again*.
+
+## Local development and tests
+
+No accounts are needed for local development:
+
+```bash
+node tools/dev.mjs            # app on http://localhost:8080, API on http://localhost:8787
+```
+
+This runs the real Worker code in Node against a built-in mock of the GitHub API. The mock "repository" is stored as plain files in `.dev-data/repo/` (git-ignored) with a commit log. Dev users: `amar / amar-dev-password` and `priya / priya-dev-password`. Use `--port`/`--api-port` if those ports are taken, and `--seed migration` to start from migrated data. For manual failure testing it exposes `POST /__dev/fail?status=500&path=/contents/`, `POST /__dev/corrupt?path=data/customers.json`, `POST /__dev/expire-sessions` and `GET /__dev/commits` on the API port (these exist only in the dev server).
+
+**Automated tests** (Node's built-in test runner, no dependencies):
+
+```bash
+npm test          # or: node --test "tests/*.test.mjs"
+```
+
+They cover the Worker (sign-in, sessions, CORS, path allow-list, stale-write rejection, GitHub error mapping), the data model (filters, numbering, snapshots, conflicts, commit messages), the template engine as it runs in the browser (PREMNATH, escaping, sandbox), two-user concurrency end-to-end through the real Worker code, and the migration tool.
+
+**Against a real GitHub repository**, use Wrangler's local mode with a throwaway private repo: put `GITHUB_TOKEN=…` and `USERS=…` in `worker/.dev.vars` (git-ignored), set `ALLOWED_ORIGINS` to include your local site, run `npx wrangler dev` in `worker/`, and serve the app with `LEDGER_API_URL` pointing at it.
+
+## Deploying updates
+
+- **App changes:** push to `main` in the `ledger` repository; the workflow tests and redeploys automatically.
+- **Worker changes:** `cd worker && npx wrangler deploy`.
+- **Secrets:** `npx wrangler secret put <NAME>` takes effect immediately.
+- **Library updates:** `vendor/` holds pinned copies of Nunjucks 3.2.4, html2canvas 1.4.1 and jsPDF 4.2.1 (licenses alongside). To update one, download the package tarball from the npm registry, check its `sha512` integrity, and replace the file.
+
+## Security notes
+
+- The GitHub token exists only as a Cloudflare secret, is limited to the data repository's contents, and is never sent to the browser. Responses from the Worker never include it or GitHub's temporary download URLs.
+- **Keep `ledger-data` private.** It contains customer names, addresses, GSTINs (which include PANs), amounts and bank details. A public repository would expose all of it, including history, permanently.
+- Sign-in uses PBKDF2 password hashes stored only as a Cloudflare secret, rate limiting per IP and per username, and the same error for unknown users and wrong passwords. Use long passwords (12+ characters).
+- Sessions are random 256-bit tokens; only their SHA-256 is stored server-side. Logging out revokes the session on the server; changing a password or removing a user revokes all of that user's sessions.
+- The API only answers the site in `ALLOWED_ORIGINS`, only reads/writes the four kinds of data files, rejects invalid JSON, and sets the commit author itself.
+- The app's Content-Security-Policy allows scripts only from the site itself (no inline scripts, no `eval`); libraries are vendored, not loaded from CDNs. Templates render in a script-less sandbox; the app refuses to run inside another site's frame.
+- Why tokens instead of cookies: `github.io` and `workers.dev` are different sites and Safari blocks cross-site cookies. If you later serve both from your own domain, cookie sessions become possible.
+- Don't paste untrusted templates from the internet; a design can still display (and its author could have embedded) anything.
+
+## Free-tier limits
+
+| Service | Free allowance | Typical use for two people |
+|---|---|---|
+| GitHub Pages | 1 GB site, ~100 GB/month | < 1 MB site |
+| GitHub API | 5,000 requests/hour per token | a few hundred per day |
+| Cloudflare Workers | 100,000 requests/day, 10 ms CPU each | a few hundred per day |
+| Workers KV | 100,000 reads + 1,000 writes per day | one read per request, one write per sign-in |
+
+Cost: **₹0**.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| "Ledger isn't configured yet" | Set the `LEDGER_API_URL` variable in the app repository and re-run the Pages workflow. |
+| Sign-in shows "Can't reach the Ledger server" | Check the Worker URL (`…/api/health`), and that `ALLOWED_ORIGINS` is exactly `https://YOUR-GITHUB-USERNAME.github.io`. Redeploy the Worker after editing `wrangler.toml`. |
+| "Too many sign-in attempts" | Wait a minute. |
+| "The server's GitHub token is invalid or expired" | [Rotate the token](#secrets-and-settings-reference). |
+| "…token doesn't have access…" / "repository or branch not found" | Check `GITHUB_OWNER`/`GITHUB_REPO`/`GITHUB_BRANCH` and that the token includes `ledger-data` with Contents read & write. |
+| "A data file can't be read" | [Restore the last good version](#backup-and-recovery-using-git) of the named file. |
+| Download PDF fails | Use **Print → Save as PDF** (also gives selectable text). |
+| Long item descriptions push PREMNATH rows out of line | The PREMNATH design stacks each column separately; keep descriptions to one line or shorten them. |
+
+## Project structure
+
+```
+index.html            app shell + Content-Security-Policy
+styles.css            app styles (the original Ledger look)
+invoice.css           invoice document styles, used inside the preview/print/PDF frame
+config.js             Worker URL (filled in by the deploy workflow)
+js/app.js             user interface
+js/store.js           data-access layer: all GitHub I/O, caching and conflict handling
+js/model.js           data model: schemas, snapshots, numbering, operations, commit messages
+js/render.js          rendering, sandboxed preview, print, PDF
+js/render-worker.js   Nunjucks, isolated in a Web Worker
+js/filters.js         template filters (money, date, nl2br, rupees, paise)
+js/layouts.js         built-in designs: Default, PREMNATH, Classic
+vendor/               nunjucks, html2canvas, jsPDF (pinned) + licenses
+worker/worker.js      Cloudflare Worker (sign-in + GitHub proxy)
+worker/wrangler.toml.example, worker/hash-password.mjs
+tools/dev.mjs         local development server (real Worker code + mock GitHub)
+tools/mock-github.mjs mock GitHub API used by tests and dev server
+tools/migrate-from-v2.mjs   one-time import from the old app
+tools/build-config.mjs      writes the Worker URL at deploy time
+tests/                automated tests (node --test)
+.github/workflows/pages.yml  GitHub Pages deployment
+```

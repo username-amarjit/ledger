@@ -1,0 +1,27 @@
+# Secrets and deployment-specific Worker config — never commit these
+worker/.dev.vars
+worker/wrangler.toml
+.dev.vars
+.env
+*.local.*
+
+# Wrangler / Node
+.wrangler/
+node_modules/
+
+# Local development data (tools/dev.mjs mock GitHub repository)
+.dev-data/
+
+# Migration inputs/outputs may contain customer data
+migration/
+old-data*.json
+supabase-export*.json
+
+# Generated invoices are never stored
+*.pdf
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+_site/

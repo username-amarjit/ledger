@@ -1,0 +1,4 @@
+# Consistent LF line endings on every platform.
+* text=auto eol=lf
+# Vendored libraries must stay byte-identical to the integrity-checked npm releases.
+vendor/*.js -text

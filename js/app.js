@@ -1,0 +1,1516 @@
+// Ledger UI. Adapted from the original single-file app; all persistence goes
+// through store.js and all template rendering through render.js.
+import * as M from "./model.js";
+import { createStore } from "./store.js";
+import { renderTemplate, createPreview, printInvoice, downloadPdf, messageHtml } from "./render.js";
+import { STARTER_DESIGNS, DEFAULT_LAYOUT, premnathStarterTemplate, sampleInvoice } from "./layouts.js";
+
+// SECURITY: refuse to run inside another site's frame (clickjacking).
+if (window.top !== window.self) {
+  document.body.textContent = "Ledger can't be shown inside another website.";
+  throw new Error("Ledger refuses to run in a frame");
+}
+
+const $ = (id) => document.getElementById(id);
+const esc = M.escapeHtml;
+const apiBase = (() => {
+  const v = (window.LEDGER_CONFIG || {}).apiBase || "";
+  return !v || v.includes("__LEDGER_API_URL__") ? null : v.replace(/\/+$/, "");
+})();
+const store = createStore({ apiBase });
+
+const ui = {
+  appEntered: false,
+  editingTemplate: null, // {id, baseVersion}
+  formCustomFields: [],
+  editingCustomFieldId: null,
+  templateDirty: false,
+  editingCustomer: null, // {id, baseVersion}
+  selection: { templateId: null, customerId: null, mode: "existing" },
+  draft: null,
+  lastInvoiceHtml: null,
+  previewVisible: false,
+  busy: new Set(),
+};
+let itemKey = 0;
+
+// ================================================================ small helpers
+
+let toastTimer;
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 2800);
+}
+
+function setBusy(btn, busy, label) {
+  if (busy) {
+    btn.dataset.label = btn.dataset.label || btn.textContent;
+    btn.textContent = label || "Saving…";
+    btn.disabled = true;
+  } else {
+    if (btn.dataset.label) btn.textContent = btn.dataset.label;
+    delete btn.dataset.label;
+    btn.disabled = false;
+  }
+}
+
+// Runs an async action once at a time per key (prevents duplicate saves).
+async function exclusive(key, fn) {
+  if (ui.busy.has(key)) return undefined;
+  ui.busy.add(key);
+  try {
+    return await fn();
+  } finally {
+    ui.busy.delete(key);
+  }
+}
+
+function setStatus(el, html, kind = "") {
+  el.className = `save-status ${kind}`.trim();
+  el.innerHTML = html;
+}
+
+function commitHtml(commit) {
+  if (commit && commit.url && /^https:\/\//.test(commit.url)) {
+    return `Saved to GitHub · <a href="${esc(commit.url)}" target="_blank" rel="noopener noreferrer">commit ${esc(String(commit.sha || "").slice(0, 7))}</a>`;
+  }
+  return "Saved to GitHub.";
+}
+
+const fmtDate = (iso) => (iso ? M.formatDate(iso, store.settings().dateFormat) : "—");
+const fmtWhen = (iso) => {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return isNaN(d) ? "" : `${M.formatDate(M.toISODate(d), store.settings().dateFormat)} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+};
+const money = (v, currency) => M.formatMoney(v, currency ?? "₹", store.settings().locale);
+
+// ---------------------------------------------------------------- dialog
+
+let dialogResolve = null;
+function dialog({ title, bodyHtml = "", actions, wide = false }) {
+  if (dialogResolve) dialogResolve(null);
+  $("dialogTitle").textContent = title;
+  $("dialogBody").innerHTML = bodyHtml;
+  $("dialogCard").classList.toggle("wide", wide);
+  const box = $("dialogActions");
+  box.className = `modal-actions${actions.length > 2 ? " stack" : ""}`;
+  box.innerHTML = "";
+  return new Promise((resolve) => {
+    dialogResolve = resolve;
+    for (const a of actions) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = `btn ${a.kind === "primary" ? "btn-primary" : a.kind === "text" ? "btn-text" : "btn-ghost"}`;
+      b.textContent = a.label;
+      b.addEventListener("click", () => closeDialog(a.value));
+      box.appendChild(b);
+    }
+    $("dialogOverlay").classList.remove("hidden");
+    const primary = box.querySelector(".btn-primary") || box.querySelector("button");
+    if (primary) primary.focus();
+  });
+}
+function closeDialog(value) {
+  $("dialogOverlay").classList.add("hidden");
+  const r = dialogResolve;
+  dialogResolve = null;
+  if (r) r(value ?? null);
+}
+$("dialogOverlay").addEventListener("click", (e) => {
+  if (e.target.id === "dialogOverlay") closeDialog(null);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && dialogResolve) closeDialog(null);
+});
+
+async function confirmDialog(title, body, okLabel = "Delete") {
+  const v = await dialog({ title, bodyHtml: `<p>${esc(body)}</p>`, actions: [{ label: "Cancel", value: false }, { label: okLabel, kind: "primary", value: true }] });
+  return v === true;
+}
+
+// ---------------------------------------------------------------- status pill
+
+const STATUS_LABELS = {
+  loading: "Loading…", synced: "Up to date", saving: "Saving…", saved: "Saved",
+  conflict: "Conflict detected", offline: "Offline", auth: "Sign-in required", error: "Save failed",
+};
+let pillTimer;
+function setPill(state, title = "") {
+  const pill = $("syncPill");
+  pill.className = `sync-pill st-${state}`;
+  $("syncLabel").textContent = STATUS_LABELS[state] || state;
+  pill.title = title || "";
+  clearTimeout(pillTimer);
+  if (state === "saved") pillTimer = setTimeout(() => setPill("synced"), 4000);
+}
+store.on("status", (s) => setPill(s.state, s.message));
+window.addEventListener("offline", () => setPill("offline", "No internet connection — changes can't be saved."));
+window.addEventListener("online", () => ui.appEntered && checkForChanges(true));
+
+// ---------------------------------------------------------------- local drafts
+// Temporary, this-device-only copies of unsaved editor contents. They are
+// never treated as saved data and never override GitHub data: resuming one
+// still goes through the normal version check when saving.
+
+const draftKey = (kind) => `ledger.draft.${store.user ? store.user.id : "anon"}.${kind}`;
+function saveLocalDraft(kind, data) {
+  try {
+    localStorage.setItem(draftKey(kind), JSON.stringify({ savedAt: new Date().toISOString(), data }));
+  } catch {
+    /* storage full or blocked — drafts are best effort */
+  }
+}
+function loadLocalDraft(kind) {
+  try {
+    return JSON.parse(localStorage.getItem(draftKey(kind)) || "null");
+  } catch {
+    return null;
+  }
+}
+function clearLocalDraft(kind) {
+  try {
+    localStorage.removeItem(draftKey(kind));
+  } catch {
+    /* ignore */
+  }
+}
+// Debounce with flush(): pending work can be forced to run immediately (used
+// to write drafts synchronously when the page is being closed or reloaded).
+const debounce = (fn, ms) => {
+  let t;
+  let pending = null;
+  const run = (...a) => {
+    pending = a;
+    clearTimeout(t);
+    t = setTimeout(() => {
+      pending = null;
+      fn(...a);
+    }, ms);
+  };
+  run.flush = () => {
+    if (!pending) return;
+    clearTimeout(t);
+    const a = pending;
+    pending = null;
+    fn(...a);
+  };
+  return run;
+};
+
+// ================================================================ boot / auth / state screens
+
+function showState(html) {
+  $("appRoot").classList.add("hidden");
+  $("stateScreen").classList.remove("hidden");
+  $("stateCard").innerHTML = html;
+}
+
+function showLogin(message) {
+  $("authOverlay").classList.remove("hidden");
+  const msg = $("authMsg");
+  if (message) {
+    msg.textContent = message;
+    msg.className = "auth-msg err";
+  } else msg.className = "auth-msg";
+  $("authSub").textContent = ui.appEntered ? "Your session ended. Sign in again — your unsaved changes are still here." : "Sign in to your invoices.";
+  setTimeout(() => ($("auth-username").value ? $("auth-password") : $("auth-username")).focus(), 0);
+}
+
+$("authForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const username = $("auth-username").value.trim();
+  const password = $("auth-password").value;
+  const msg = $("authMsg");
+  if (!username || !password) {
+    msg.textContent = "Enter your username and password.";
+    msg.className = "auth-msg err";
+    return;
+  }
+  const btn = $("authSubmitBtn");
+  setBusy(btn, true, "Signing in…");
+  msg.className = "auth-msg";
+  try {
+    await store.login(username, password, $("auth-remember").checked);
+    $("auth-password").value = "";
+    $("authOverlay").classList.add("hidden");
+    if (ui.appEntered) {
+      $("accountName").textContent = store.user.name;
+      setPill("synced");
+      toast("Signed in — you can save again.");
+      checkForChanges(true);
+    } else await loadData();
+  } catch (err) {
+    const text = {
+      INVALID_CREDENTIALS: "Invalid username or password.",
+      RATE_LIMITED: "Too many attempts. Wait a minute and try again.",
+      OFFLINE: "You're offline or the server can't be reached.",
+    }[err.code] || err.message || "Sign-in failed.";
+    msg.textContent = text;
+    msg.className = "auth-msg err";
+  } finally {
+    setBusy(btn, false);
+  }
+});
+
+store.on("auth", () => {
+  setPill("auth", "Session expired");
+  showLogin();
+});
+
+async function boot() {
+  if (!apiBase) {
+    showState(`<div class="section-title">Ledger isn't configured yet</div>
+      <p class="section-hint">The address of the Ledger API (Cloudflare Worker) is missing. Set the <code>LEDGER_API_URL</code> repository variable and re-run the GitHub Pages workflow — see the README.</p>`);
+    return;
+  }
+  if (!store.hasSession()) {
+    showState(`<div class="section-title">Ledger</div><p class="section-hint">Sign in to continue.</p>`);
+    showLogin();
+    return;
+  }
+  try {
+    await store.checkSession();
+  } catch (e) {
+    if (e.code === "AUTH_REQUIRED") return showLogin();
+    return showConnectionError(e);
+  }
+  await loadData();
+}
+
+function showConnectionError(e) {
+  const offline = e.code === "OFFLINE" || e.code === "TIMEOUT";
+  showState(`<div class="section-title">${offline ? "Can't reach Ledger" : "Something went wrong"}</div>
+    <p class="section-hint">${esc(e.message || "Unknown error")}${offline ? " Check your internet connection." : ""}</p>
+    <div class="btn-row"><button class="btn btn-primary" id="retryBtn" type="button">Try again</button></div>`);
+  $("retryBtn").addEventListener("click", () => boot());
+}
+
+async function loadData() {
+  showState(`<div class="section-title"><span class="spinner"></span>Loading your data from GitHub…</div>`);
+  try {
+    const { empty } = await store.loadAll();
+    if (empty) return showSetup();
+    enterApp();
+  } catch (e) {
+    if (e.code === "AUTH_REQUIRED") return showLogin();
+    if (e.code === "INVALID_DATA") {
+      showState(`<div class="section-title">A data file can't be read</div>
+        <p class="section-hint">${esc(e.message)}</p>
+        <p class="section-hint">Nothing has been changed. To fix it, open the data repository on GitHub, find the file's history, and restore the last good version (see “Backup and recovery” in the README). Then try again.</p>
+        <div class="btn-row"><button class="btn btn-primary" id="retryBtn" type="button">Try again</button></div>`);
+      $("retryBtn").addEventListener("click", () => loadData());
+      return;
+    }
+    showConnectionError(e);
+  }
+}
+
+function showSetup() {
+  showState(`<div class="section-title">Set up your data repository</div>
+    <p class="section-hint">The GitHub data repository has no Ledger files yet. Ledger will create <code>data/settings.json</code> (and optionally the PREMNATH starter template) with a commit for each.</p>
+    <p class="section-hint">Moving from the old app? Don't do this — import your old data with the migration tool instead (see the README).</p>
+    <label class="checkbox-row" for="setupPremnath"><input type="checkbox" id="setupPremnath" checked> Add the PREMNATH starter template</label>
+    <div class="btn-row"><button class="btn btn-primary" id="setupBtn" type="button">Set up data repository</button></div>
+    <div class="inline-msg" id="setupMsg"></div>`);
+  $("setupBtn").addEventListener("click", async () => {
+    const btn = $("setupBtn");
+    setBusy(btn, true, "Setting up…");
+    try {
+      await store.setupRepository({ starterTemplate: $("setupPremnath").checked ? premnathStarterTemplate(M.newId) : null });
+      await loadData();
+    } catch (e) {
+      $("setupMsg").className = "inline-msg err";
+      $("setupMsg").textContent = `${e.message} Nothing else was changed.`;
+      setBusy(btn, false);
+    }
+  });
+}
+
+function enterApp() {
+  ui.appEntered = true;
+  $("stateScreen").classList.add("hidden");
+  $("appRoot").classList.remove("hidden");
+  $("accountName").textContent = store.user ? store.user.name : "";
+  populateStarterSelect();
+  clearTemplateForm();
+  clearCustomerForm();
+  refreshAll();
+  offerDrafts();
+  setPill("synced");
+}
+
+$("logoutBtn").addEventListener("click", async () => {
+  const hasDraft = (ui.draft && ui.draft.dirty) || ui.templateDirty || loadLocalDraft("invoice") || loadLocalDraft("template");
+  if (hasDraft && !(await confirmDialog("Log out?", "You have unsaved changes on this device. Logging out deletes them.", "Log out"))) return;
+  clearLocalDraft("invoice");
+  clearLocalDraft("template");
+  await store.logout();
+  window.location.reload();
+});
+
+// ================================================================ navigation + refresh
+
+function switchView(view) {
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.view === view));
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${view}`));
+  if (view === "templates") renderTemplateList();
+  if (view === "customers") renderCustomerList();
+  if (view === "history") renderHistory();
+  if (view === "invoice") refreshSelectionUI();
+}
+document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => switchView(t.dataset.view)));
+
+function refreshAll() {
+  renderTemplateList();
+  renderCustomerList();
+  populateTemplatePicker();
+  populateCustomerPicker();
+  populateHistoryFilter();
+  renderHistory();
+  refreshSelectionUI();
+}
+
+let lastCheck = 0;
+async function checkForChanges(force = false) {
+  if (!ui.appEntered || !store.hasSession() || document.visibilityState !== "visible") return;
+  if (!force && Date.now() - lastCheck < 20000) return;
+  lastCheck = Date.now();
+  try {
+    await store.refreshIfChanged();
+    if (navigator.onLine !== false && $("syncPill").classList.contains("st-offline")) setPill("synced");
+  } catch (e) {
+    if (e.code === "OFFLINE" || e.code === "TIMEOUT") setPill("offline", e.message);
+  }
+}
+$("refreshBtn").addEventListener("click", async () => {
+  setPill("loading");
+  await checkForChanges(true);
+  if ($("syncPill").classList.contains("st-loading")) setPill("synced");
+});
+document.addEventListener("visibilitychange", () => checkForChanges());
+window.addEventListener("focus", () => checkForChanges());
+setInterval(() => checkForChanges(), 120000);
+
+store.on("data", ({ source }) => {
+  refreshAll();
+  if (source === "remote") noticeRemoteChanges();
+});
+
+// If the record open in an editor was changed by someone else, say so now
+// (saving would also detect it).
+function noticeRemoteChanges() {
+  const box = $("globalNotice");
+  const d = ui.draft;
+  if (d && d.baseVersion != null) {
+    const cur = store.invoice(d.id);
+    if (!cur) {
+      box.innerHTML = `<div class="notice err"><span><b>Invoice ${esc(d.number)} was permanently deleted by someone else.</b> Your copy is still open; saving will ask what to do.</span></div>`;
+      return;
+    }
+    if (cur.version !== d.baseVersion) {
+      box.innerHTML = `<div class="notice"><span><b>${esc(cur.updatedBy)} changed invoice ${esc(cur.number)} at ${esc(fmtWhen(cur.updatedAt))}.</b> Your edits are kept; when you save you'll be able to compare and choose.</span></div>`;
+      return;
+    }
+  }
+  box.innerHTML = "";
+  toast("Updated with the latest changes from GitHub");
+}
+
+// ================================================================ save errors + conflicts
+
+function describeError(e) {
+  switch (e.code) {
+    case "OFFLINE":
+    case "TIMEOUT":
+      return "You're offline or the server didn't answer — nothing was saved. Your changes are still here.";
+    case "AUTH_REQUIRED":
+      return "Your session expired — sign in again, then press Save. Your changes are still here.";
+    case "RATE_LIMITED":
+    case "GITHUB_RATE_LIMITED":
+      return `GitHub is rate-limiting requests — nothing was saved. Try again in ${Math.ceil((e.details.retryAfter || 60) / 60)} minute(s).`;
+    case "GITHUB_UNAVAILABLE":
+      return "GitHub isn't responding right now — nothing was saved. Try again shortly.";
+    case "GITHUB_TOKEN_INVALID":
+    case "GITHUB_FORBIDDEN":
+    case "GITHUB_NOT_FOUND":
+    case "CONFIG_ERROR":
+      return `${e.message} Nothing was saved.`;
+    case "UNCERTAIN":
+    case "FY_CHANGE":
+    case "VALIDATION":
+    case "TEMPLATE_MISSING":
+    case "BUSY":
+      return e.message;
+    default:
+      return `Save failed: ${e.message || "unknown error"}. Nothing was saved.`;
+  }
+}
+
+// fields: [label, getter, optional summarize(a, b) → [mineText, theirsText]]
+function diffRows(fields, mine, theirs) {
+  const rows = fields
+    .map(([label, get, summarize]) => {
+      const a = String(get(mine) ?? "");
+      const b = String(get(theirs) ?? "");
+      if (a === b) return "";
+      const [x, y] = summarize ? summarize(a, b) : [a, b];
+      return `<tr><td>${esc(label)}</td><td>${esc(x) || "<i>empty</i>"}</td><td>${esc(y) || "<i>empty</i>"}</td></tr>`;
+    })
+    .join("");
+  return rows ? `<table class="diff-table"><thead><tr><th>Field</th><th>Your version</th><th>Their version</th></tr></thead><tbody>${rows}</tbody></table>` : "<p>No visible differences in the main fields.</p>";
+}
+
+// Shows a conflict and returns "mine" | "theirs" | null (keep editing).
+async function resolveConflict(e, entityLabel, fields, mine) {
+  const cur = e.details.current;
+  if (!cur) {
+    const v = await dialog({
+      title: `This ${entityLabel} was deleted`,
+      bodyHtml: `<p>Someone else deleted it while you were editing. Your changes are still here.</p>`,
+      actions: [{ label: "Keep editing", value: null }, { label: "Save my version as new", kind: "primary", value: "recreate" }],
+    });
+    return v;
+  }
+  const who = cur.updatedBy || "someone else";
+  return dialog({
+    title: "Conflict detected",
+    wide: true,
+    bodyHtml: `<p><b>${esc(who)}</b> changed this ${esc(entityLabel)} at ${esc(fmtWhen(cur.updatedAt))} while you were editing. Nothing was saved yet. Choose what to keep:</p>${diffRows(fields, mine, cur)}
+      <p class="section-hint">Whichever you choose, the other version stays in the GitHub history.</p>`,
+    actions: [
+      { label: "Keep editing", kind: "text", value: null },
+      { label: "Discard mine — load theirs", value: "theirs" },
+      { label: "Save mine over theirs", kind: "primary", value: "mine" },
+    ],
+  });
+}
+
+// ================================================================ TEMPLATES
+
+const designPreview = createPreview($("designPreview"));
+const TEMPLATE_INPUTS = ["t-label", "t-bizname", "t-address", "t-phone", "t-email", "t-taxid", "t-currency", "t-prefix", "t-taxrate", "t-termdays", "t-bank", "t-terms", "t-layout"];
+const TEMPLATE_FIELDS = [
+  ["Label", (r) => r.label],
+  ["Business name", (r) => r.business?.name],
+  ["Address", (r) => r.business?.address],
+  ["Phone", (r) => r.business?.phone],
+  ["Email", (r) => r.business?.email],
+  ["Tax / GSTIN", (r) => r.business?.taxid],
+  ["Currency", (r) => r.currency],
+  ["Number prefix", (r) => r.numbering?.prefix],
+  ["Default tax %", (r) => r.defaultTaxRate],
+  ["Payment due days", (r) => r.paymentTermsDays],
+  ["Bank / payment details", (r) => r.bank],
+  ["Terms", (r) => r.terms],
+  ["Custom fields", (r) => (r.customFields || []).map((f) => `${f.label}: ${f.scope === "template" ? f.value || "—" : "per invoice"}`).join("\n")],
+  ["Invoice design", (r) => r.layout, () => ["Your edited design", "Their edited design"]],
+];
+
+function populateStarterSelect() {
+  $("t-starter").innerHTML = STARTER_DESIGNS.map((d) => `<option value="${esc(d.id)}">${esc(d.label)}</option>`).join("");
+}
+
+function clearTemplateForm() {
+  for (const id of ["t-label", "t-bizname", "t-address", "t-phone", "t-email", "t-taxid", "t-bank", "t-terms"]) $(id).value = "";
+  $("t-currency").value = "₹";
+  $("t-prefix").value = "INV-";
+  $("t-taxrate").value = 0;
+  $("t-termdays").value = 15;
+  $("t-layout").value = DEFAULT_LAYOUT;
+  ui.editingTemplate = null;
+  ui.newTemplateId = M.newId("tpl");
+  ui.formCustomFields = [];
+  ui.templateDirty = false;
+  $("templateFormTitle").textContent = "Add a business template";
+  $("cancelTemplateEdit").classList.add("hidden");
+  $("customFieldEditor").classList.add("hidden");
+  renderCustomFieldList();
+  renderDesignPreview();
+}
+
+function fillTemplateForm(t, { fromDraft = false } = {}) {
+  $("t-label").value = t.label || "";
+  $("t-bizname").value = t.business?.name || "";
+  $("t-address").value = t.business?.address || "";
+  $("t-phone").value = t.business?.phone || "";
+  $("t-email").value = t.business?.email || "";
+  $("t-taxid").value = t.business?.taxid || "";
+  $("t-currency").value = t.currency ?? "₹";
+  $("t-prefix").value = t.numbering?.prefix ?? "";
+  $("t-taxrate").value = t.defaultTaxRate ?? 0;
+  $("t-termdays").value = t.paymentTermsDays ?? 0;
+  $("t-bank").value = t.bank || "";
+  $("t-terms").value = t.terms || "";
+  $("t-layout").value = t.layout || DEFAULT_LAYOUT;
+  ui.formCustomFields = structuredClone(t.customFields || []);
+  ui.templateDirty = fromDraft;
+  if (!fromDraft) ui.editingTemplate = t.version ? { id: t.id, baseVersion: t.version } : null;
+  if (!ui.editingTemplate) ui.newTemplateId = t.id || M.newId("tpl");
+  $("templateFormTitle").textContent = ui.editingTemplate ? `Edit template — ${t.label}` : "Add a business template";
+  $("cancelTemplateEdit").classList.toggle("hidden", !ui.editingTemplate && !fromDraft);
+  setStatus($("templateSaveStatus"), "");
+  renderCustomFieldList();
+  renderDesignPreview();
+}
+
+function readTemplateRecord() {
+  return {
+    id: ui.editingTemplate ? ui.editingTemplate.id : ui.newTemplateId,
+    label: $("t-label").value.trim(),
+    business: {
+      name: $("t-bizname").value.trim(),
+      address: $("t-address").value.trim(),
+      phone: $("t-phone").value.trim(),
+      email: $("t-email").value.trim(),
+      taxid: $("t-taxid").value.trim(),
+    },
+    currency: $("t-currency").value.trim() || "₹",
+    numbering: { prefix: $("t-prefix").value.trim() },
+    defaultTaxRate: parseFloat($("t-taxrate").value) || 0,
+    paymentTermsDays: parseInt($("t-termdays").value, 10) || 0,
+    bank: $("t-bank").value.trim(),
+    terms: $("t-terms").value.trim(),
+    customFields: structuredClone(ui.formCustomFields),
+    layout: $("t-layout").value,
+  };
+}
+
+const saveTemplateDraft = debounce(() => {
+  if (ui.templateDirty) saveLocalDraft("template", { editing: ui.editingTemplate, record: readTemplateRecord() });
+}, 500);
+function templateChanged() {
+  ui.templateDirty = true;
+  $("cancelTemplateEdit").classList.remove("hidden");
+  saveTemplateDraft();
+  scheduleDesignPreview();
+}
+TEMPLATE_INPUTS.forEach((id) => $(id).addEventListener("input", templateChanged));
+
+let designSeq = 0;
+async function renderDesignPreview() {
+  const my = ++designSeq;
+  const settings = store.settings();
+  const snap = M.snapshotContent(readTemplateRecord(), settings);
+  const ctx = M.buildRenderContext(sampleInvoice(M.todayISO, M.addDaysISO, M.monthLabel), snap, { sampleMode: true });
+  const res = await renderTemplate(snap.layout, ctx, M.renderOptions(snap, settings));
+  if (my !== designSeq) return;
+  designPreview.show(res.ok ? res.html : messageHtml(`Template error — ${res.error}`));
+}
+const scheduleDesignPreview = debounce(renderDesignPreview, 250);
+
+$("applyStarterBtn").addEventListener("click", async () => {
+  const d = STARTER_DESIGNS.find((x) => x.id === $("t-starter").value);
+  if (!d) return;
+  const current = $("t-layout").value.trim();
+  if (current && current !== d.layout.trim() && !(await confirmDialog("Replace the design?", `The design markup will be replaced with “${d.label}”. Your current markup in this form will be lost (saved templates and invoices are not affected).`, "Replace"))) return;
+  $("t-layout").value = d.layout;
+  templateChanged();
+});
+
+// ---------- custom fields (per template)
+function renderCustomFieldList() {
+  const list = $("customFieldList");
+  if (!ui.formCustomFields.length) {
+    list.innerHTML = '<div class="empty-state" style="padding:24px 10px;">No custom fields yet.</div>';
+    return;
+  }
+  list.innerHTML = ui.formCustomFields
+    .map((f) => `<div class="list-row"><div><div class="list-title">${esc(f.label)}</div>
+      <div class="list-sub">${f.scope === "template" ? `Fixed: ${esc(f.value || "—")}` : "Filled in per invoice"} · key: <code>${esc(f.key)}</code></div></div>
+      <div class="list-actions"><button class="icon-btn" data-act="edit" data-id="${esc(f.id)}" type="button">Edit</button>
+      <button class="icon-btn danger" data-act="del" data-id="${esc(f.id)}" type="button">Remove</button></div></div>`)
+    .join("");
+}
+$("customFieldList").addEventListener("click", async (e) => {
+  const btn = e.target.closest(".icon-btn");
+  if (!btn) return;
+  const f = ui.formCustomFields.find((x) => x.id === btn.dataset.id);
+  if (!f) return;
+  if (btn.dataset.act === "edit") return openCustomFieldEditor(f);
+  if (await confirmDialog("Remove custom field?", `“${f.label}” will be removed from this template. Designs referencing custom.${f.key} will show it blank. Existing invoices keep their own copy.`, "Remove")) {
+    ui.formCustomFields = ui.formCustomFields.filter((x) => x.id !== f.id);
+    renderCustomFieldList();
+    templateChanged();
+  }
+});
+function openCustomFieldEditor(f) {
+  ui.editingCustomFieldId = f ? f.id : null;
+  $("cf-label").value = f ? f.label : "";
+  $("cf-scope").value = f ? f.scope : "template";
+  $("cf-value").value = f ? f.value || "" : "";
+  $("cf-value-wrap").classList.toggle("hidden", $("cf-scope").value !== "template");
+  $("customFieldEditor").classList.remove("hidden");
+  $("cf-label").focus();
+}
+$("addCustomFieldBtn").addEventListener("click", () => openCustomFieldEditor(null));
+$("cancelCustomFieldBtn").addEventListener("click", () => $("customFieldEditor").classList.add("hidden"));
+$("cf-scope").addEventListener("change", (e) => $("cf-value-wrap").classList.toggle("hidden", e.target.value !== "template"));
+$("saveCustomFieldBtn").addEventListener("click", () => {
+  const label = $("cf-label").value.trim();
+  if (!label) return toast("Give the field a label");
+  const scope = $("cf-scope").value;
+  const value = scope === "template" ? $("cf-value").value.trim() : "";
+  if (ui.editingCustomFieldId) {
+    Object.assign(ui.formCustomFields.find((x) => x.id === ui.editingCustomFieldId), { label, scope, value });
+  } else {
+    // Key derived from the label once and never changed, so designs keep working after a rename.
+    const used = ui.formCustomFields.map((x) => x.key);
+    let base = label.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "field";
+    if (/^\d/.test(base)) base = `f_${base}`;
+    let key = base;
+    for (let n = 2; used.includes(key); n++) key = `${base}_${n}`;
+    ui.formCustomFields.push({ id: M.newId("cf"), key, label, scope, value });
+  }
+  $("customFieldEditor").classList.add("hidden");
+  renderCustomFieldList();
+  templateChanged();
+});
+
+// ---------- save / list / delete
+$("saveTemplateBtn").addEventListener("click", () => exclusive("template", () => saveTemplate(readTemplateRecord(), ui.editingTemplate ? ui.editingTemplate.baseVersion : null)));
+$("cancelTemplateEdit").addEventListener("click", async () => {
+  if (ui.templateDirty && !(await confirmDialog("Discard changes?", "Your unsaved changes to this template will be lost.", "Discard"))) return;
+  clearLocalDraft("template");
+  clearTemplateForm();
+});
+
+async function saveTemplate(record, baseVersion) {
+  if (!record.label) return toast("Give this template a label");
+  const btn = $("saveTemplateBtn");
+  const status = $("templateSaveStatus");
+  setBusy(btn, true);
+  setStatus(status, "Saving to GitHub…");
+  try {
+    const res = await store.saveTemplate(record, baseVersion);
+    clearLocalDraft("template");
+    clearTemplateForm();
+    setStatus(status, `${esc(record.label)} — ${commitHtml(res.commit)}`, "ok");
+    toast("Template saved");
+  } catch (e) {
+    if (e.code === "CONFLICT") {
+      setStatus(status, "Conflict — nothing was saved.", "err");
+      const choice = await resolveConflict(e, "template", TEMPLATE_FIELDS, record);
+      setBusy(btn, false);
+      if (choice === "mine") return saveTemplate(record, e.details.current.version);
+      if (choice === "recreate") return saveTemplate(record, null);
+      if (choice === "theirs") {
+        clearLocalDraft("template");
+        fillTemplateForm(e.details.current);
+        setStatus(status, "Loaded their version.");
+      }
+      return;
+    }
+    setStatus(status, esc(describeError(e)), "err");
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+function renderTemplateList() {
+  const list = $("templateList");
+  const templates = store.templates();
+  if (!templates.length) {
+    list.innerHTML = '<div class="empty-state">No templates yet — add your first business identity above.</div>';
+    return;
+  }
+  const counts = {};
+  for (const i of store.invoices()) counts[i.templateId] = (counts[i.templateId] || 0) + 1;
+  list.innerHTML = templates
+    .map((t) => `<div class="list-row"><div><div class="list-title">${esc(t.label)}</div>
+      <div class="list-sub">${esc(t.business?.name || "—")} · ${counts[t.id] || 0} invoice(s) · next number ${esc(store.suggestInvoiceNumber(t.id))}</div>
+      <div class="list-meta">Updated ${esc(fmtWhen(t.updatedAt))} by ${esc(t.updatedBy || "—")}</div></div>
+      <div class="list-actions"><button class="icon-btn" data-act="edit" data-id="${esc(t.id)}" type="button">Edit</button>
+      <button class="icon-btn danger" data-act="del" data-id="${esc(t.id)}" type="button">Delete</button></div></div>`)
+    .join("");
+}
+$("templateList").addEventListener("click", async (e) => {
+  const btn = e.target.closest(".icon-btn");
+  if (!btn) return;
+  const t = store.template(btn.dataset.id);
+  if (!t) return;
+  if (btn.dataset.act === "edit") {
+    if (ui.templateDirty && !(await confirmDialog("Discard changes?", "You have unsaved changes in the template form.", "Discard"))) return;
+    clearLocalDraft("template");
+    fillTemplateForm(t);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    return;
+  }
+  if (!(await confirmDialog("Delete this template?", `Template “${t.label}” will be removed. Past invoices keep their own frozen copy of it, but you won't be able to pick it for new invoices.`))) return;
+  await exclusive(`del-${t.id}`, async () => {
+    try {
+      await store.deleteTemplate(t.id, t.version);
+      if (ui.editingTemplate && ui.editingTemplate.id === t.id) clearTemplateForm();
+      toast("Template deleted");
+    } catch (err) {
+      toast(err.code === "CONFLICT" ? "Someone else changed this template — review it before deleting." : describeError(err));
+    }
+  });
+});
+
+// ================================================================ CUSTOMERS
+
+const CUSTOMER_FIELDS = [["Name", (r) => r.name], ["Address", (r) => r.address], ["Email", (r) => r.email], ["Tax ID", (r) => r.taxid]];
+
+function clearCustomerForm() {
+  for (const id of ["cu-name", "cu-address", "cu-email", "cu-taxid"]) $(id).value = "";
+  ui.editingCustomer = null;
+  ui.newCustomerId = M.newId("cus");
+  $("customerFormTitle").textContent = "Add a customer";
+  $("cancelCustomerEdit").classList.add("hidden");
+}
+function fillCustomerForm(c) {
+  $("cu-name").value = c.name || "";
+  $("cu-address").value = c.address || "";
+  $("cu-email").value = c.email || "";
+  $("cu-taxid").value = c.taxid || "";
+  ui.editingCustomer = { id: c.id, baseVersion: c.version };
+  $("customerFormTitle").textContent = `Edit customer — ${c.name}`;
+  $("cancelCustomerEdit").classList.remove("hidden");
+  setStatus($("customerSaveStatus"), "");
+}
+$("cancelCustomerEdit").addEventListener("click", clearCustomerForm);
+$("saveCustomerBtn").addEventListener("click", () =>
+  exclusive("customer", () =>
+    saveCustomer(
+      {
+        id: ui.editingCustomer ? ui.editingCustomer.id : ui.newCustomerId,
+        name: $("cu-name").value.trim(),
+        address: $("cu-address").value.trim(),
+        email: $("cu-email").value.trim(),
+        taxid: $("cu-taxid").value.trim(),
+      },
+      ui.editingCustomer ? ui.editingCustomer.baseVersion : null,
+    ),
+  ),
+);
+
+async function saveCustomer(record, baseVersion) {
+  if (!record.name) return toast("Give the customer a name");
+  const btn = $("saveCustomerBtn");
+  const status = $("customerSaveStatus");
+  setBusy(btn, true);
+  setStatus(status, "Saving to GitHub…");
+  try {
+    const res = await store.saveCustomer(record, baseVersion);
+    clearCustomerForm();
+    setStatus(status, `${esc(record.name)} — ${commitHtml(res.commit)}`, "ok");
+    toast("Customer saved");
+  } catch (e) {
+    if (e.code === "CONFLICT") {
+      setStatus(status, "Conflict — nothing was saved.", "err");
+      const choice = await resolveConflict(e, "customer", CUSTOMER_FIELDS, record);
+      setBusy(btn, false);
+      if (choice === "mine") return saveCustomer(record, e.details.current.version);
+      if (choice === "recreate") return saveCustomer(record, null);
+      if (choice === "theirs") fillCustomerForm(e.details.current);
+      return;
+    }
+    setStatus(status, esc(describeError(e)), "err");
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+function renderCustomerList() {
+  const list = $("customerList");
+  const customers = store.customers();
+  if (!customers.length) {
+    list.innerHTML = '<div class="empty-state">No customers yet — add one above, or save one from a one-off invoice.</div>';
+    return;
+  }
+  const counts = {};
+  for (const i of store.invoices()) if (i.customerId) counts[i.customerId] = (counts[i.customerId] || 0) + 1;
+  list.innerHTML = customers
+    .map((c) => `<div class="list-row"><div><div class="list-title">${esc(c.name)}</div>
+      <div class="list-sub">${esc(c.taxid ? `GSTIN ${c.taxid}` : c.email || c.address || "—")} · ${counts[c.id] || 0} invoice(s)</div></div>
+      <div class="list-actions"><button class="icon-btn" data-act="edit" data-id="${esc(c.id)}" type="button">Edit</button>
+      <button class="icon-btn danger" data-act="del" data-id="${esc(c.id)}" type="button">Delete</button></div></div>`)
+    .join("");
+}
+$("customerList").addEventListener("click", async (e) => {
+  const btn = e.target.closest(".icon-btn");
+  if (!btn) return;
+  const c = store.customer(btn.dataset.id);
+  if (!c) return;
+  if (btn.dataset.act === "edit") {
+    fillCustomerForm(c);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    return;
+  }
+  if (!(await confirmDialog("Delete this customer?", `Customer “${c.name}” will be removed. Past invoices keep their own copy of the customer's details.`))) return;
+  await exclusive(`del-${c.id}`, async () => {
+    try {
+      await store.deleteCustomer(c.id, c.version);
+      if (ui.editingCustomer && ui.editingCustomer.id === c.id) clearCustomerForm();
+      toast("Customer deleted");
+    } catch (err) {
+      toast(err.code === "CONFLICT" ? "Someone else changed this customer — review it before deleting." : describeError(err));
+    }
+  });
+});
+
+// ================================================================ NEW INVOICE — selection
+
+const invoicePreview = createPreview($("invoicePreview"));
+const INVOICE_FIELDS = [
+  ["Number", (r) => r.number],
+  ["Date", (r) => r.date],
+  ["Billing period", (r) => r.period],
+  ["Due date", (r) => r.duedate],
+  ["Client", (r) => r.client?.name],
+  ["Client address", (r) => r.client?.address],
+  ["Client GSTIN", (r) => r.client?.taxid],
+  ["Items", (r) => (r.items || []).map((i) => `${i.code ? `${i.code} ` : ""}${i.name} × ${i.qty} @ ${i.rate}${i.tax ? ` +${i.tax}%` : ""}`).join("\n")],
+  ["Per-invoice fields", (r) => Object.entries(r.customValues || {}).filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join("\n")],
+  ["Notes", (r) => r.notes],
+  ["Status", (r) => (r.deletedAt ? "Deleted" : "")],
+];
+
+function populateTemplatePicker() {
+  const sel = $("pick-template");
+  const prev = sel.value || ui.selection.templateId;
+  const ts = store.templates();
+  sel.innerHTML = ts.length ? ts.map((t) => `<option value="${esc(t.id)}">${esc(t.label)}</option>`).join("") : '<option value="">No templates yet — add one in the Templates tab</option>';
+  if (prev && ts.some((t) => t.id === prev)) sel.value = prev;
+  ui.selection.templateId = sel.value || null;
+}
+function populateCustomerPicker() {
+  const sel = $("pick-customer");
+  const prev = sel.value || ui.selection.customerId;
+  const cs = store.customers();
+  sel.innerHTML = cs.length ? cs.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("") : '<option value="">No saved customers yet</option>';
+  if (prev && cs.some((c) => c.id === prev)) sel.value = prev;
+  ui.selection.customerId = sel.value || null;
+  updateNextMonthAvailability();
+}
+$("pick-template").addEventListener("change", (e) => {
+  ui.selection.templateId = e.target.value || null;
+  updateNextMonthAvailability();
+});
+$("pick-customer").addEventListener("change", (e) => {
+  ui.selection.customerId = e.target.value || null;
+  updateNextMonthAvailability();
+});
+document.querySelectorAll(".mode-btn").forEach((btn) =>
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".mode-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    ui.selection.mode = btn.dataset.mode;
+    $("existingCustomerBlock").classList.toggle("hidden", ui.selection.mode !== "existing");
+    $("oneoffCustomerBlock").classList.toggle("hidden", ui.selection.mode !== "oneoff");
+  }),
+);
+
+function findLastInvoice(templateId, customerId) {
+  return store
+    .invoices()
+    .filter((i) => i.templateId === templateId && i.customerId === customerId)
+    .sort((a, b) => (b.date || "").localeCompare(a.date || "") || (b.createdAt || "").localeCompare(a.createdAt || ""))[0] || null;
+}
+function updateNextMonthAvailability() {
+  const btn = $("genNextMonthBtn");
+  const note = $("nextMonthNote");
+  const { templateId, customerId } = ui.selection;
+  const last = templateId && customerId ? findLastInvoice(templateId, customerId) : null;
+  btn.disabled = !last;
+  note.classList.toggle("hidden", !!last);
+  note.textContent = !templateId || !customerId ? "Pick a template and a customer first." : "No previous invoice for this customer under this template yet — create an ad hoc invoice first.";
+}
+
+const newItem = (tax) => ({ _key: `it${++itemKey}`, code: "", name: "", qty: 1, rate: 0, tax: tax || 0 });
+
+function newDraft(tpl, client, customerId, date = M.todayISO()) {
+  return {
+    id: M.newId("inv"),
+    baseVersion: null,
+    originalNumber: null,
+    templateId: tpl.id,
+    customerId,
+    saveCustomer: false,
+    number: store.suggestInvoiceNumber(tpl.id),
+    date,
+    period: M.monthLabel(date),
+    duedate: M.addDaysISO(date, tpl.paymentTermsDays || 0),
+    client,
+    items: [newItem(tpl.defaultTaxRate)],
+    customValues: {},
+    notes: "",
+    snapshotId: null,
+    useCurrentTemplate: true,
+    dirty: false,
+  };
+}
+const clientOf = (c) => ({ name: c.name || "", address: c.address || "", email: c.email || "", taxid: c.taxid || "" });
+
+async function startDraft(draft, label) {
+  if (ui.draft && ui.draft.dirty && !(await confirmDialog("Replace the open invoice?", "The invoice you're editing has unsaved changes. Starting another one discards them.", "Discard and continue"))) return;
+  ui.draft = draft;
+  ui.draft.label = label;
+  clearLocalDraft("invoice");
+  switchView("invoice");
+  openEditor();
+}
+
+$("genAdhocBtn").addEventListener("click", () => {
+  const tpl = store.template(ui.selection.templateId);
+  const cust = store.customer(ui.selection.customerId);
+  if (!tpl) return toast("Pick a template first");
+  if (!cust) return toast("Pick a customer first");
+  startDraft(newDraft(tpl, clientOf(cust), cust.id), `Ad hoc invoice for ${cust.name} — ${tpl.label}`);
+});
+$("genNextMonthBtn").addEventListener("click", () => {
+  const tpl = store.template(ui.selection.templateId);
+  const cust = store.customer(ui.selection.customerId);
+  const last = tpl && cust ? findLastInvoice(tpl.id, cust.id) : null;
+  if (!last) return;
+  const date = M.addMonthISO(last.date);
+  const d = newDraft(tpl, clientOf(cust), cust.id, date);
+  d.items = structuredClone(last.items).map((it) => ({ ...it, _key: `it${++itemKey}` }));
+  d.customValues = structuredClone(last.customValues || {});
+  startDraft(d, `Next month for ${cust.name} — ${tpl.label} (${M.monthLabel(date)})`);
+});
+$("startOneoffBtn").addEventListener("click", () => {
+  const tpl = store.template(ui.selection.templateId);
+  if (!tpl) return toast("Pick a template first");
+  const name = $("oo-name").value.trim();
+  if (!name) return toast("Enter the customer's name");
+  const d = newDraft(tpl, { name, address: $("oo-address").value.trim(), email: $("oo-email").value.trim(), taxid: $("oo-taxid").value.trim() }, null);
+  d.saveCustomer = $("oo-save").checked;
+  startDraft(d, `One-off invoice for ${name} — ${tpl.label}`);
+});
+$("changeSelectionBtn").addEventListener("click", async () => {
+  if (ui.draft && ui.draft.dirty && !(await confirmDialog("Close this invoice?", "Your unsaved changes to this invoice will be discarded.", "Discard changes"))) return;
+  ui.draft = null;
+  clearLocalDraft("invoice");
+  $("globalNotice").innerHTML = "";
+  refreshSelectionUI();
+});
+
+function refreshSelectionUI() {
+  populateTemplatePicker();
+  populateCustomerPicker();
+  const open = !!ui.draft;
+  $("selectionCard").classList.toggle("hidden", open);
+  $("contextBanner").classList.toggle("hidden", !open);
+  $("editorSection").classList.toggle("hidden", !open);
+  if (open) {
+    $("contextLabel").textContent = ui.draft.label || "";
+    renderSnapshotNote();
+  }
+  applyMobilePreview();
+}
+
+// ================================================================ NEW INVOICE — editor
+
+function openEditor() {
+  setStatus($("invoiceSaveStatus"), "");
+  refreshSelectionUI();
+  renderInvoiceForm();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+// The template state this invoice renders with: its frozen snapshot, or the
+// live template for new invoices / after "Update to current template".
+function draftSnapshot() {
+  const d = ui.draft;
+  if (!d.useCurrentTemplate && d.snapshotId) {
+    const s = store.snapshotOf({ id: d.id, snapshotId: d.snapshotId });
+    if (s) return s;
+  }
+  const t = store.template(d.templateId);
+  return t ? M.snapshotContent(t, store.settings()) : null;
+}
+
+function renderInvoiceForm() {
+  const d = ui.draft;
+  $("i-number").value = d.number;
+  $("i-date").value = d.date;
+  $("i-period").value = d.period;
+  $("i-duedate").value = d.duedate;
+  $("c-name").value = d.client.name;
+  $("c-address").value = d.client.address;
+  $("c-email").value = d.client.email;
+  $("c-taxid").value = d.client.taxid;
+  $("i-notes").value = d.notes;
+  renderInvoiceCustomFields();
+  renderItemRows();
+  renderSnapshotNote();
+  renderInvoicePreview();
+}
+
+function renderInvoiceCustomFields() {
+  const snap = draftSnapshot();
+  const fields = ((snap && snap.customFields) || []).filter((f) => f.scope === "invoice");
+  const grid = $("invoiceCustomFieldsGrid");
+  $("invoiceCustomFieldsCard").classList.toggle("hidden", !fields.length);
+  grid.innerHTML = fields
+    .map((f) => `<div class="field full"><label>${esc(f.label)}</label><input type="text" class="cf-input" data-key="${esc(f.key)}" value="${esc(ui.draft.customValues[f.key] || "")}"></div>`)
+    .join("");
+}
+$("invoiceCustomFieldsGrid").addEventListener("input", (e) => {
+  if (!e.target.classList.contains("cf-input")) return;
+  ui.draft.customValues[e.target.dataset.key] = e.target.value;
+  draftChanged();
+});
+
+function renderSnapshotNote() {
+  const d = ui.draft;
+  const box = $("snapshotNote");
+  if (!d) return (box.innerHTML = "");
+  const t = store.template(d.templateId);
+  if (d.baseVersion == null || !d.snapshotId) {
+    box.innerHTML = t ? `When you save, ${esc(t.label)}'s current details and design are frozen into this invoice, so later template changes won't alter it.` : "This invoice's template no longer exists.";
+    return;
+  }
+  const snap = store.snapshotOf({ id: d.id, snapshotId: d.snapshotId });
+  if (d.useCurrentTemplate) {
+    box.innerHTML = `Will switch to ${esc(t ? t.label : "the template")}'s current details and design when you save. <button class="btn-text" id="undoSnapshotBtn" type="button">Undo</button>`;
+    $("undoSnapshotBtn").addEventListener("click", () => {
+      d.useCurrentTemplate = false;
+      renderInvoiceCustomFields();
+      renderSnapshotNote();
+      draftChanged();
+    });
+    return;
+  }
+  const label = snap ? snap.label : "its template";
+  const when = snap && snap.capturedAt ? ` as it was on ${esc(fmtDate(snap.capturedAt.slice(0, 10)))}` : "";
+  let html = `Uses ${esc(label)}${when}.`;
+  if (!t) html += " That template has since been deleted; this invoice keeps its frozen copy.";
+  else if (snap) {
+    const { capturedAt, ...frozen } = snap;
+    if (M.canonicalJSON(frozen) !== M.canonicalJSON(M.snapshotContent(t, store.settings()))) {
+      html += ` The template has changed since. <button class="btn-text" id="useCurrentBtn" type="button">Update to current template</button>`;
+    }
+  }
+  box.innerHTML = html;
+  const btn = $("useCurrentBtn");
+  if (btn) {
+    btn.addEventListener("click", () => {
+      d.useCurrentTemplate = true;
+      renderInvoiceCustomFields();
+      renderSnapshotNote();
+      draftChanged();
+    });
+  }
+}
+
+function renderItemRows() {
+  const body = $("itemsBody");
+  body.innerHTML = "";
+  const snap = draftSnapshot();
+  for (const item of ui.draft.items) {
+    if (!item._key) item._key = `it${++itemKey}`;
+    const tr = document.createElement("tr");
+    tr.dataset.key = item._key;
+    tr.innerHTML = `<td class="col-code"><input type="text" class="f-code" placeholder="Code" aria-label="Code" value="${esc(item.code || "")}"></td>
+      <td><input type="text" class="f-name" placeholder="Item or service" aria-label="Description" value="${esc(item.name || "")}"></td>
+      <td class="col-qty"><input type="number" class="f-qty num" min="0" step="any" aria-label="Quantity" value="${esc(item.qty)}"></td>
+      <td class="col-rate"><input type="number" class="f-rate num" min="0" step="0.01" aria-label="Price" value="${esc(item.rate)}"></td>
+      <td class="col-tax"><input type="number" class="f-tax num" min="0" step="0.5" aria-label="Tax percent" value="${esc(item.tax)}"></td>
+      <td class="col-amt"><span class="row-amt num">${esc(money((Number(item.qty) || 0) * (Number(item.rate) || 0), snap ? snap.currency : "₹"))}</span></td>
+      <td class="col-del"><button class="del-row" type="button" title="Remove item" aria-label="Remove item">&times;</button></td>`;
+    body.appendChild(tr);
+  }
+}
+$("itemsBody").addEventListener("input", (e) => {
+  const tr = e.target.closest("tr");
+  const item = tr && ui.draft.items.find((i) => i._key === tr.dataset.key);
+  if (!item) return;
+  const cls = e.target.className;
+  if (cls.includes("f-code")) item.code = e.target.value;
+  else if (cls.includes("f-name")) item.name = e.target.value;
+  else if (cls.includes("f-qty")) item.qty = parseFloat(e.target.value) || 0;
+  else if (cls.includes("f-rate")) item.rate = parseFloat(e.target.value) || 0;
+  else if (cls.includes("f-tax")) item.tax = parseFloat(e.target.value) || 0;
+  const snap = draftSnapshot();
+  tr.querySelector(".row-amt").textContent = money((item.qty || 0) * (item.rate || 0), snap ? snap.currency : "₹");
+  draftChanged();
+});
+$("itemsBody").addEventListener("click", (e) => {
+  if (!e.target.closest(".del-row")) return;
+  const key = e.target.closest("tr").dataset.key;
+  ui.draft.items = ui.draft.items.filter((i) => i._key !== key);
+  const tpl = store.template(ui.draft.templateId);
+  if (!ui.draft.items.length) ui.draft.items.push(newItem(tpl ? tpl.defaultTaxRate : 0));
+  renderItemRows();
+  draftChanged();
+});
+$("addItem").addEventListener("click", () => {
+  const tpl = store.template(ui.draft.templateId);
+  ui.draft.items.push(newItem(tpl ? tpl.defaultTaxRate : 0));
+  renderItemRows();
+  draftChanged();
+  const rows = $("itemsBody").querySelectorAll(".f-name");
+  rows[rows.length - 1].focus();
+});
+
+for (const [id, key] of [["i-number", "number"], ["i-period", "period"], ["i-duedate", "duedate"], ["i-notes", "notes"]]) {
+  $(id).addEventListener("input", (e) => {
+    ui.draft[key] = e.target.value;
+    draftChanged();
+  });
+}
+for (const id of ["c-name", "c-address", "c-email", "c-taxid"]) {
+  $(id).addEventListener("input", (e) => {
+    ui.draft.client[id.slice(2)] = e.target.value;
+    draftChanged();
+  });
+}
+$("i-date").addEventListener("input", (e) => {
+  ui.draft.date = e.target.value;
+  if (M.isISODate(e.target.value)) {
+    const tpl = store.template(ui.draft.templateId);
+    ui.draft.duedate = M.addDaysISO(e.target.value, tpl ? tpl.paymentTermsDays : 0);
+    $("i-duedate").value = ui.draft.duedate;
+  }
+  draftChanged();
+});
+
+const persistInvoiceDraft = debounce(() => {
+  if (ui.draft && ui.draft.dirty) saveLocalDraft("invoice", ui.draft);
+}, 400);
+function draftChanged() {
+  ui.draft.dirty = true;
+  setStatus($("invoiceSaveStatus"), "Unsaved changes — a draft is kept on this device until you save.");
+  persistInvoiceDraft();
+  scheduleInvoicePreview();
+}
+
+let previewSeq = 0;
+async function renderInvoiceHtml() {
+  const d = ui.draft;
+  const snap = draftSnapshot();
+  if (!snap) return { ok: false, error: "This invoice's template no longer exists." };
+  const ctx = M.buildRenderContext(d, snap);
+  return renderTemplate(snap.layout, ctx, M.renderOptions(snap, store.settings()));
+}
+async function renderInvoicePreview() {
+  if (!ui.draft) return;
+  const my = ++previewSeq;
+  const res = await renderInvoiceHtml();
+  if (my !== previewSeq) return;
+  ui.lastInvoiceHtml = res.ok ? res.html : null;
+  invoicePreview.show(res.ok ? res.html : messageHtml(`Template error — ${res.error}`));
+}
+const scheduleInvoicePreview = debounce(renderInvoicePreview, 200);
+
+function draftRecord() {
+  const d = ui.draft;
+  return {
+    id: d.id,
+    number: d.number.trim(),
+    templateId: d.templateId,
+    snapshotId: d.snapshotId || undefined,
+    customerId: d.customerId || null,
+    date: d.date,
+    period: d.period,
+    duedate: d.duedate,
+    client: { ...d.client },
+    items: d.items.map(({ _key, ...it }) => it),
+    customValues: { ...d.customValues },
+    notes: d.notes,
+  };
+}
+
+$("saveInvoice").addEventListener("click", () => exclusive("invoice", saveInvoiceFlow));
+
+async function saveInvoiceFlow() {
+  const d = ui.draft;
+  if (!d) return;
+  const status = $("invoiceSaveStatus");
+  if (!d.client.name.trim() || !d.items.some((it) => String(it.name || "").trim())) return setStatus(status, "Add a client name and at least one item first.", "err");
+  if (!d.number.trim()) return setStatus(status, "Enter an invoice number.", "err");
+  if (!M.isISODate(d.date)) return setStatus(status, "Enter a valid invoice date.", "err");
+  const record = draftRecord();
+  const numberChanged = d.baseVersion == null || M.normalizeNumber(d.number) !== M.normalizeNumber(d.originalNumber);
+  if (numberChanged) {
+    const other = store.numberClashElsewhere(record);
+    if (other && !(await confirmDialog("Invoice number already used", `Number ${record.number} was already used on ${fmtDate(other.date)} for ${other.client?.name || "another customer"} (in another financial year). Save anyway?`, "Save anyway"))) return;
+  }
+  const btn = $("saveInvoice");
+  setBusy(btn, true);
+  setStatus(status, "Saving to GitHub…");
+  try {
+    if (d.saveCustomer && !d.customerId) {
+      d.pendingCustomerId = d.pendingCustomerId || M.newId("cus");
+      await store.saveCustomer({ id: d.pendingCustomerId, ...clientOf(d.client) }, null);
+      d.customerId = d.pendingCustomerId;
+      d.saveCustomer = false;
+      record.customerId = d.customerId;
+    }
+    const res = await store.saveInvoice({ record, baseVersion: d.baseVersion, useCurrentTemplate: d.useCurrentTemplate || d.baseVersion == null, originalNumber: d.originalNumber });
+    Object.assign(d, { baseVersion: res.record.version, originalNumber: res.record.number, snapshotId: res.record.snapshotId, useCurrentTemplate: false, dirty: false });
+    clearLocalDraft("invoice");
+    $("globalNotice").innerHTML = "";
+    d.label = `Invoice ${res.record.number} — ${res.record.client.name}`;
+    refreshSelectionUI();
+    setStatus(status, `Invoice ${esc(res.record.number)} — ${commitHtml(res.commit)}`, "ok");
+    toast(`Invoice ${res.record.number} saved`);
+  } catch (e) {
+    if (e.code === "NUMBER_TAKEN") {
+      const clash = e.details.clash || {};
+      const next = store.suggestInvoiceNumber(d.templateId);
+      setStatus(status, "That number is taken — nothing was saved.", "err");
+      const v = await dialog({
+        title: "Invoice number already used",
+        bodyHtml: `<p>Number <b>${esc(record.number)}</b> is already used by the invoice for <b>${esc(clash.client?.name || "another customer")}</b> dated ${esc(fmtDate(clash.date))}${clash.createdBy ? ` (saved by ${esc(clash.createdBy)})` : ""}. Nothing was saved and your invoice is still open.</p>`,
+        actions: [{ label: "Edit number", value: "edit" }, { label: `Use ${next}`, kind: "primary", value: "next" }],
+      });
+      if (v === "next") {
+        d.number = next;
+        $("i-number").value = next;
+        draftChanged();
+        setBusy(btn, false);
+        return await saveInvoiceFlow();
+      }
+      $("i-number").focus();
+      return;
+    }
+    if (e.code === "CONFLICT") {
+      setStatus(status, "Conflict — nothing was saved.", "err");
+      const choice = await resolveConflict(e, "invoice", INVOICE_FIELDS, record);
+      setBusy(btn, false);
+      if (choice === "mine" || choice === "recreate") {
+        d.baseVersion = choice === "mine" ? e.details.current.version : null;
+        if (choice === "recreate") d.useCurrentTemplate = true;
+        return await saveInvoiceFlow();
+      }
+      if (choice === "theirs") {
+        loadInvoiceIntoEditor(e.details.current);
+        setStatus(status, "Loaded their version.");
+      }
+      return;
+    }
+    setStatus(status, esc(describeError(e)), "err");
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+function loadInvoiceIntoEditor(rec, label) {
+  const d = structuredClone(rec);
+  ui.draft = {
+    ...d,
+    baseVersion: rec.version,
+    originalNumber: rec.number,
+    items: (d.items || []).map((it) => ({ ...it, _key: `it${++itemKey}` })),
+    customValues: d.customValues || {},
+    client: { name: "", address: "", email: "", taxid: "", ...d.client },
+    useCurrentTemplate: false,
+    saveCustomer: false,
+    dirty: false,
+    label: label || `Invoice ${rec.number} — ${rec.client?.name || ""}`,
+  };
+  clearLocalDraft("invoice");
+  $("globalNotice").innerHTML = "";
+  switchView("invoice");
+  openEditor();
+}
+
+// ---------- PDF / print (generated on this device; never uploaded)
+async function exportHtml() {
+  const res = await renderInvoiceHtml();
+  if (!res.ok) {
+    toast("Fix the template error before exporting");
+    return null;
+  }
+  return res.html;
+}
+$("downloadPdf").addEventListener("click", () =>
+  exclusive("pdf", async () => {
+    const btn = $("downloadPdf");
+    const html = await exportHtml();
+    if (!html) return;
+    setBusy(btn, true, "Preparing…");
+    try {
+      await downloadPdf(html, ui.draft.number || "invoice");
+      toast("PDF downloaded");
+    } catch (e) {
+      console.error(e);
+      toast("Could not generate the PDF — use Print → Save as PDF instead");
+    } finally {
+      setBusy(btn, false);
+    }
+  }),
+);
+$("printInvoice").addEventListener("click", () =>
+  exclusive("print", async () => {
+    const html = await exportHtml();
+    if (!html) return;
+    try {
+      await printInvoice(html);
+    } catch (e) {
+      console.error(e);
+      toast("Printing failed — try Download PDF instead");
+    }
+  }),
+);
+
+// ---------- mobile preview toggle
+function applyMobilePreview() {
+  const isMobile = window.innerWidth < 900;
+  const open = !!ui.draft;
+  $("mobilePreviewToggle").classList.toggle("hidden", !(isMobile && open));
+  $("previewCol").classList.toggle("hidden", isMobile && !ui.previewVisible);
+  if (!isMobile || ui.previewVisible) invoicePreview.refit();
+}
+$("mobilePreviewToggle").addEventListener("click", () => {
+  ui.previewVisible = !ui.previewVisible;
+  $("mobilePreviewToggle").textContent = ui.previewVisible ? "Hide preview" : "Show preview";
+  applyMobilePreview();
+});
+window.addEventListener("resize", debounce(applyMobilePreview, 150));
+
+// ================================================================ HISTORY
+
+function populateHistoryFilter() {
+  const sel = $("historyTemplate");
+  const prev = sel.value;
+  const labels = new Map(store.templates().map((t) => [t.id, t.label]));
+  for (const inv of store.invoices({ all: true })) {
+    if (!labels.has(inv.templateId)) labels.set(inv.templateId, (store.snapshotOf(inv) || {}).label || "Deleted template");
+  }
+  sel.innerHTML = `<option value="">All templates</option>${[...labels].map(([id, l]) => `<option value="${esc(id)}">${esc(l)}</option>`).join("")}`;
+  if ([...labels.keys()].includes(prev)) sel.value = prev;
+}
+for (const id of ["historySearch", "historyTemplate", "historySort"]) $(id).addEventListener("input", () => renderHistory());
+
+function invoiceRow(r, actions) {
+  const snap = store.snapshotOf(r) || {};
+  const tplLabel = (store.template(r.templateId) || {}).label || snap.label || "Deleted template";
+  const deleted = r.deletedAt ? ` · deleted ${esc(fmtDate(r.deletedAt.slice(0, 10)))} by ${esc(r.deletedBy || "—")}` : "";
+  return `<div class="list-row"><div><div class="list-title">${esc(r.client?.name || "—")}</div>
+    <div class="list-sub">${esc(r.number)} · ${esc(tplLabel)} · ${esc(fmtDate(r.date))} · ${esc(money(r.totals ? r.totals.grand : 0, snap.currency))}${deleted}</div>
+    <div class="list-meta">Saved ${esc(fmtWhen(r.updatedAt))} by ${esc(r.updatedBy || "—")}</div></div>
+    <div class="list-actions">${actions.map(([act, label, danger]) => `<button class="icon-btn${danger ? " danger" : ""}" data-act="${act}" data-id="${esc(r.id)}" type="button">${label}</button>`).join("")}</div></div>`;
+}
+
+function renderHistory() {
+  const q = $("historySearch").value.trim().toLowerCase();
+  const tplFilter = $("historyTemplate").value;
+  const sort = $("historySort").value;
+  const matches = (r) => (!tplFilter || r.templateId === tplFilter) && (!q || `${r.number} ${r.client?.name || ""}`.toLowerCase().includes(q));
+  const num = (s) => parseInt(String(s).replace(/\D+/g, ""), 10) || 0;
+  const sorters = {
+    date: (a, b) => (b.date || "").localeCompare(a.date || "") || num(b.number) - num(a.number),
+    number: (a, b) => num(b.number) - num(a.number) || (b.date || "").localeCompare(a.date || ""),
+    updated: (a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""),
+  };
+  const active = store.invoices().filter(matches).sort(sorters[sort] || sorters.date);
+  $("historyList").innerHTML = active.length
+    ? active.map((r) => invoiceRow(r, [["open", "Open"], ["dup", "Duplicate"], ["del", "Delete", true]])).join("")
+    : `<div class="empty-state">${store.invoices().length ? "No invoices match." : "No invoices saved yet."}</div>`;
+  const deleted = store.invoices({ deleted: true }).sort((a, b) => (b.deletedAt || "").localeCompare(a.deletedAt || ""));
+  $("deletedCard").classList.toggle("hidden", !deleted.length);
+  $("deletedList").innerHTML = deleted.map((r) => invoiceRow(r, [["restore", "Restore"], ["purge", "Delete forever", true]])).join("");
+}
+
+async function historyAction(act, id) {
+  const rec = store.invoice(id);
+  if (!rec) return;
+  if (act === "open") {
+    if (ui.draft && ui.draft.dirty && !(await confirmDialog("Replace the open invoice?", "The invoice you're editing has unsaved changes. Opening another one discards them.", "Discard and open"))) return;
+    loadInvoiceIntoEditor(rec);
+    return;
+  }
+  if (act === "dup") {
+    const tpl = store.template(rec.templateId);
+    if (!tpl) return toast("That invoice's template was deleted — can't duplicate it");
+    const d = newDraft(tpl, { name: "", address: "", email: "", taxid: "", ...structuredClone(rec.client) }, rec.customerId, rec.date);
+    Object.assign(d, { period: rec.period, duedate: rec.duedate, notes: rec.notes || "", customValues: structuredClone(rec.customValues || {}) });
+    d.items = structuredClone(rec.items).map((it) => ({ ...it, _key: `it${++itemKey}` }));
+    d.dirty = true;
+    await startDraft(d, `${tpl.label} → ${rec.client?.name || ""} (duplicate of ${rec.number})`);
+    toast(`Duplicated as ${d.number} — remember to save it`);
+    return;
+  }
+  const verbs = {
+    del: ["Move to Recently deleted?", `Invoice ${rec.number} for ${rec.client?.name} will be moved to “Recently deleted”. You can restore it any time.`, "Delete"],
+    purge: ["Delete permanently?", `Invoice ${rec.number} will be removed from the app. It stays recoverable from the GitHub history, but its number can then be reused.`, "Delete forever"],
+  };
+  if (verbs[act] && !(await confirmDialog(...verbs[act]))) return;
+  const run = { del: store.deleteInvoice, restore: store.restoreInvoice, purge: store.purgeInvoice }[act];
+  setPill("saving");
+  try {
+    await run(id, rec.version);
+    toast({ del: "Moved to Recently deleted", restore: `Restored ${rec.number}`, purge: "Permanently deleted" }[act]);
+    if (act !== "restore" && ui.draft && ui.draft.id === id) {
+      ui.draft = null;
+      refreshSelectionUI();
+    }
+  } catch (e) {
+    toast(e.code === "CONFLICT" ? `${(e.details.current || {}).updatedBy || "Someone"} changed this invoice just now — the list is refreshed, check it and try again.` : describeError(e));
+  }
+}
+for (const listId of ["historyList", "deletedList"]) {
+  $(listId).addEventListener("click", (e) => {
+    const btn = e.target.closest(".icon-btn");
+    if (btn) exclusive(`hist-${btn.dataset.id}`, () => historyAction(btn.dataset.act, btn.dataset.id));
+  });
+}
+
+// ================================================================ drafts on start
+
+function offerDrafts() {
+  const inv = loadLocalDraft("invoice");
+  const box = $("invoiceDraftNotice");
+  box.innerHTML = "";
+  if (inv && inv.data && !ui.draft) {
+    const d = inv.data;
+    box.innerHTML = `<div class="notice"><span><b>Unsaved invoice on this device</b> — ${esc(d.number || "")} for ${esc(d.client?.name || "—")}, last edited ${esc(fmtWhen(inv.savedAt))}. It has not been saved to GitHub.</span>
+      <span class="btn-row"><button class="btn btn-primary" id="resumeInvoiceDraft" type="button">Resume</button><button class="btn btn-text" id="discardInvoiceDraft" type="button">Discard</button></span></div>`;
+    $("resumeInvoiceDraft").addEventListener("click", () => {
+      box.innerHTML = "";
+      ui.draft = { ...d, dirty: true };
+      switchView("invoice");
+      openEditor();
+      setStatus($("invoiceSaveStatus"), "Draft restored — not yet saved to GitHub.");
+      if (d.baseVersion != null) noticeRemoteChanges();
+    });
+    $("discardInvoiceDraft").addEventListener("click", () => {
+      clearLocalDraft("invoice");
+      box.innerHTML = "";
+    });
+  }
+  const tpl = loadLocalDraft("template");
+  const tbox = $("templateDraftNotice");
+  tbox.innerHTML = "";
+  if (tpl && tpl.data) {
+    tbox.innerHTML = `<div class="notice"><span><b>Unsaved template changes on this device</b> — ${esc(tpl.data.record?.label || "untitled")}, last edited ${esc(fmtWhen(tpl.savedAt))}.</span>
+      <span class="btn-row"><button class="btn btn-primary" id="resumeTemplateDraft" type="button">Resume</button><button class="btn btn-text" id="discardTemplateDraft" type="button">Discard</button></span></div>`;
+    $("resumeTemplateDraft").addEventListener("click", () => {
+      tbox.innerHTML = "";
+      ui.editingTemplate = tpl.data.editing || null;
+      fillTemplateForm(tpl.data.record, { fromDraft: true });
+      switchView("templates");
+    });
+    $("discardTemplateDraft").addEventListener("click", () => {
+      clearLocalDraft("template");
+      tbox.innerHTML = "";
+    });
+  }
+}
+
+window.addEventListener("beforeunload", (e) => {
+  if (ui.busy.has("invoice") || ui.busy.has("template") || ui.busy.has("customer")) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
+
+// Write pending drafts immediately on refresh/close/tab switch so an
+// accidental reload never loses the last keystrokes.
+function flushDrafts() {
+  persistInvoiceDraft.flush();
+  saveTemplateDraft.flush();
+}
+window.addEventListener("pagehide", flushDrafts);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") flushDrafts();
+});
+
+boot();

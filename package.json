@@ -1,0 +1,15 @@
+{
+  "name": "ledger",
+  "private": true,
+  "description": "Ledger — invoice generator hosted on GitHub Pages with GitHub-backed JSON storage",
+  "type": "module",
+  "scripts": {
+    "test": "node --test \"tests/*.test.mjs\"",
+    "dev": "node tools/dev.mjs",
+    "migrate": "node tools/migrate-from-v2.mjs",
+    "hash-password": "node worker/hash-password.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
