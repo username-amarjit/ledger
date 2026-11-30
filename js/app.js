@@ -81,6 +81,8 @@ function commitHtml(commit) {
 }
 
 const fmtDate = (iso) => (iso ? M.formatDate(iso, store.settings().dateFormat) : "—");
+// Label of an invoice's template: the live template, else its frozen copy.
+const templateLabelOf = (inv) => (store.template(inv.templateId) || {}).label || (store.snapshotOf(inv) || {}).label || "another template";
 const fmtWhen = (iso) => {
   if (!iso) return "";
   const d = new Date(iso);
@@ -1229,7 +1231,7 @@ async function saveInvoiceFlow() {
   const numberChanged = d.baseVersion == null || M.normalizeNumber(d.number) !== M.normalizeNumber(d.originalNumber);
   if (numberChanged) {
     const other = store.numberClashElsewhere(record);
-    if (other && !(await confirmDialog("Invoice number already used", `Number ${record.number} was already used on ${fmtDate(other.date)} for ${other.client?.name || "another customer"} (in another financial year). Save anyway?`, "Save anyway"))) return;
+    if (other && !(await confirmDialog("Invoice number already used", `Number ${record.number} was already used on ${fmtDate(other.date)} for ${other.client?.name || "another customer"} (${templateLabelOf(other)}, in another financial year). Save anyway?`, "Save anyway"))) return;
   }
   const btn = $("saveInvoice");
   setBusy(btn, true);
@@ -1257,7 +1259,7 @@ async function saveInvoiceFlow() {
       setStatus(status, "That number is taken — nothing was saved.", "err");
       const v = await dialog({
         title: "Invoice number already used",
-        bodyHtml: `<p>Number <b>${esc(record.number)}</b> is already used by the invoice for <b>${esc(clash.client?.name || "another customer")}</b> dated ${esc(fmtDate(clash.date))}${clash.createdBy ? ` (saved by ${esc(clash.createdBy)})` : ""}. Nothing was saved and your invoice is still open.</p>`,
+        bodyHtml: `<p>Number <b>${esc(record.number)}</b> is already used by the ${esc(templateLabelOf(clash))} invoice for <b>${esc(clash.client?.name || "another customer")}</b> dated ${esc(fmtDate(clash.date))}${clash.createdBy ? ` (saved by ${esc(clash.createdBy)})` : ""}. Nothing was saved and your invoice is still open.</p>`,
         actions: [{ label: "Edit number", value: "edit" }, { label: `Use ${next}`, kind: "primary", value: "next" }],
       });
       if (v === "next") {

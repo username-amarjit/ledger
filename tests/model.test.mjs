@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as M from "../js/model.js";
 import { PREMNATH_LAYOUT, DEFAULT_LAYOUT, CLASSIC_LAYOUT, premnathStarterTemplate } from "../js/layouts.js";
-import { loadRenderWorker } from "./helpers.mjs";
+import { loadRenderWorker, tableRows } from "./helpers.mjs";
 
 const F = globalThis.LedgerFilters;
 
@@ -83,21 +83,25 @@ test("totals match the original arithmetic", () => {
   assert.deepEqual(M.computeTotals([{ qty: 1.5, rate: 33.33, tax: 0 }]), { subtotal: 50, tax: 0, grand: 50 });
 });
 
-test("invoice number suggestion continues from the highest used number", () => {
+test("invoice numbers continue across templates that share a prefix", () => {
   const prem = { id: "tpl_p", numbering: { prefix: "" } };
   const inv = [
     { templateId: "tpl_p", number: "330" },
     { templateId: "tpl_p", number: "332", deletedAt: "2026-01-01T00:00:00Z" },
-    { templateId: "tpl_x", number: "999" },
-    { templateId: "tpl_p", number: "INV-9" },
+    { templateId: "tpl_gstn", number: "338" }, // another design for the same bill book
+    { templateId: "tpl_q", number: "Q-043" }, // a different series
+    { templateId: "tpl_p", number: ".325" }, // not "no prefix + digits"
   ];
-  assert.equal(M.suggestInvoiceNumber(prem, inv), "333");
+  assert.equal(M.suggestInvoiceNumber(prem, inv), "339");
+  assert.equal(M.suggestInvoiceNumber({ id: "tpl_q", numbering: { prefix: "Q-" } }, inv), "Q-044");
   const consult = { id: "tpl_c", numbering: { prefix: "INV-" } };
   assert.equal(M.suggestInvoiceNumber(consult, [{ templateId: "tpl_c", number: "INV-001" }, { templateId: "tpl_c", number: "inv-002" }]), "INV-003");
-  assert.equal(M.suggestInvoiceNumber(consult, []), "INV-001");
+  assert.equal(M.suggestInvoiceNumber(consult, inv), "INV-001");
   assert.equal(M.suggestInvoiceNumber(prem, [{ templateId: "tpl_p", number: "0099" }]), "0100");
+  // A number can be used once per financial year, whichever template used it.
   assert.equal(M.findNumberClash(inv, { id: "new", templateId: "tpl_p", number: " 332 " }).number, "332");
-  assert.equal(M.findNumberClash(inv, { id: "new", templateId: "tpl_x", number: "332" }), null);
+  assert.equal(M.findNumberClash(inv, { id: "new", templateId: "tpl_p", number: "338" }).templateId, "tpl_gstn");
+  assert.equal(M.findNumberClash(inv, { id: "new", templateId: "tpl_p", number: "339" }), null);
 });
 
 test("git blob sha matches git hash-object", async () => {
@@ -136,9 +140,27 @@ test("PREMNATH renders every required element", async () => {
     ">Rs.<", ">P.<", "TOTAL", "12,400", "A/c No.: 123456789012", "IFSC: SBIN0001234", "E.&amp;.O.E", "For PREMNATH", "Premnath", "Auth. Signature", "P01", "M02"]) {
     assert.ok(html.includes(s), `missing ${s}`);
   }
-  // Rs./P. columns for line 1 (4 × 850 = 3,400.00)
-  assert.ok(html.includes("3,400<br>"));
-  assert.ok(html.includes("00<br>"));
+  // One table row per item: code, description, qty, rate, Rs. and P. stay together.
+  const rows = tableRows(html).map((r) => r.cells);
+  assert.deepEqual(rows.find((r) => r[0] === "1"), ["1", "P01", "Areca palm (large)", "4", "850", "3,400", "00"]);
+  assert.deepEqual(rows.find((r) => r[0] === "2"), ["2", "M02", "Garden maintenance", "1", "9,000", "9,000", "00"]);
+  assert.deepEqual(rows.at(-1), ["TOTAL", "12,400", "00"]);
+  // A blank row keeps the item area at least 300px tall: 300 - 2 × 21.25.
+  assert.ok(html.includes("height:257.5px;"));
+  assert.ok(!html.includes("<br>"), "items must not be stacked with <br>");
+});
+
+test("PREMNATH: a long description stays on its own row; blank space shrinks as items are added", async () => {
+  const render = loadRenderWorker();
+  const snap = (await M.makeSnapshot(premnathTemplate(), M.DEFAULT_SETTINGS)).content;
+  const long = "Snow White Aglaonema (with pot) — large ceramic planter, delivered and installed at site";
+  const items = Array.from({ length: 16 }, (_, i) => ({ code: `C${i + 1}`, name: i === 0 ? long : `Plant ${i + 1}`, qty: 1, rate: 100, tax: 0 }));
+  const out = render(snap.layout, M.buildRenderContext(invoice({ items }), snap), M.renderOptions(snap));
+  assert.ok(out.ok, out.error);
+  const rows = tableRows(out.html).map((r) => r.cells);
+  assert.deepEqual(rows.find((r) => r[0] === "1"), ["1", "C1", long, "1", "100", "100", "00"]);
+  assert.deepEqual(rows.find((r) => r[0] === "16"), ["16", "C16", "Plant 16", "1", "100", "100", "00"]);
+  assert.ok(out.html.includes("height:0px;"), "no blank space once the items fill the area");
 });
 
 test("default and classic layouts render; variables available", async () => {
@@ -219,7 +241,7 @@ test("record-level merge: editing invoice A succeeds after someone else changed 
   assert.equal(doc.invoices.find((i) => i.id === "inv_b").notes, "theirs");
 });
 
-test("invoice numbers are unique per template within a file (incl. deleted)", async () => {
+test("invoice numbers are unique within a file across templates (incl. deleted)", async () => {
   const { doc, snap } = await invoiceDocWith(invoice({ id: "inv_a", number: "332" }));
   assert.throws(
     () => M.applyOp(doc, { type: "invoice.save", record: invoice({ id: "inv_b", number: "332 " }), baseVersion: null, snapshot: snap, checkNumber: true }, ctx),
@@ -227,8 +249,12 @@ test("invoice numbers are unique per template within a file (incl. deleted)", as
   );
   M.applyOp(doc, { type: "invoice.delete", id: "inv_a", baseVersion: 1 }, ctx);
   assert.throws(() => M.applyOp(doc, { type: "invoice.save", record: invoice({ id: "inv_b", number: "332" }), baseVersion: null, snapshot: snap, checkNumber: true }, ctx), (e) => e.code === "NUMBER_TAKEN");
-  // Different template may reuse the number.
-  M.applyOp(doc, { type: "invoice.save", record: invoice({ id: "inv_c", number: "332", templateId: "tpl_other" }), baseVersion: null, snapshot: snap, checkNumber: true }, ctx);
+  // Another template (e.g. a second design for the same bill book) can't reuse it either.
+  assert.throws(
+    () => M.applyOp(doc, { type: "invoice.save", record: invoice({ id: "inv_c", number: "332", templateId: "tpl_other" }), baseVersion: null, snapshot: snap, checkNumber: true }, ctx),
+    (e) => e.code === "NUMBER_TAKEN",
+  );
+  M.applyOp(doc, { type: "invoice.save", record: invoice({ id: "inv_c", number: "333", templateId: "tpl_other" }), baseVersion: null, snapshot: snap, checkNumber: true }, ctx);
 });
 
 test("snapshots are shared, kept while referenced and pruned on purge", async () => {

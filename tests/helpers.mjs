@@ -20,3 +20,13 @@ export function loadRenderWorker() {
     return posted.pop();
   };
 }
+
+// Rows of rendered table markup, each as { html, cells: [cell text…] }.
+export function tableRows(html) {
+  return [...html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].map((r) => ({
+    html: r[1],
+    cells: [...r[1].matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/g)].map((c) =>
+      c[1].replace(/<[^>]*>/g, "").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim(),
+    ),
+  }));
+}

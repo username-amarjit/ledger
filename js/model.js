@@ -365,15 +365,16 @@ export function normalizeNumber(n) {
   return String(n ?? "").trim().replace(/\s+/g, " ").toLowerCase();
 }
 
-// Next number = template prefix + (highest number already used + 1), keeping
-// the zero-padding of earlier numbers. Deleted invoices count (they can be
-// restored), so a number is never handed out twice.
+// Next number = template prefix + (highest number already used with that
+// prefix + 1), keeping the zero-padding of earlier numbers. The prefix defines
+// the numbering series: templates that share a prefix (e.g. two PREMNATH
+// designs without one) continue the same sequence. Deleted invoices count
+// (they can be restored), so a number is never handed out twice.
 export function suggestInvoiceNumber(template, invoices) {
   const prefix = template?.numbering?.prefix ?? "";
   let max = 0;
   let width = 3;
   for (const inv of invoices || []) {
-    if (inv.templateId !== template.id) continue;
     const num = String(inv.number || "").trim();
     if (prefix && num.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) continue;
     const rest = num.slice(prefix.length);
@@ -387,9 +388,11 @@ export function suggestInvoiceNumber(template, invoices) {
   return prefix + String(max + 1).padStart(width, "0");
 }
 
-export function findNumberClash(invoices, { id, templateId, number }) {
+// An invoice number may be used only once per financial year, across all
+// templates (one business can have several designs for the same bill book).
+export function findNumberClash(invoices, { id, number }) {
   const n = normalizeNumber(number);
-  return (invoices || []).find((o) => o.id !== id && o.templateId === templateId && normalizeNumber(o.number) === n) || null;
+  return (invoices || []).find((o) => o.id !== id && normalizeNumber(o.number) === n) || null;
 }
 
 // ---------------------------------------------------------------- operations

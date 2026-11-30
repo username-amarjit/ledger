@@ -1,8 +1,12 @@
 // Built-in starter invoice designs (Nunjucks / Jinja-style).
 // DEFAULT and CLASSIC are copied verbatim from the original app. PREMNATH is
-// the original design plus two conditional lines: the business GSTN under the
-// address and the customer GSTIN on the blank second "M/S." line.
-// Templates stored in data/templates.json are independent copies ? editing
+// the original Bill/Cash Memo design with three changes:
+//  - one table row per item (a wrapped description used to push the rows
+//    below it out of line), with Rs. and P. as real columns;
+//  - the business GSTN in the footer under IFSC (as in the PREMNATH design
+//    with GSTN that the business already used);
+//  - the customer's GSTIN on the blank second "M/S." line, when there is one.
+// Templates stored in data/templates.json are independent copies - editing
 // these starters never changes existing templates or invoices.
 
 export const DEFAULT_LAYOUT = `<div class="pv-head">
@@ -68,6 +72,66 @@ export const DEFAULT_LAYOUT = `<div class="pv-head">
   <div class="pv-stamp">Thank you</div>
 </div>`;
 
+// Items table of the PREMNATH design. Each item is its own table row, so a
+// description that wraps onto a second line keeps its code, quantity, rate and
+// amount level with it. The blank row below the items keeps the body at least
+// 300px tall, like a printed bill book; Rs. and P. are separate columns so
+// their dividing line runs the full height.
+export function premnathItemsTable({ code = true } = {}) {
+  const line = "1.5px solid #000";
+  const th = (label, align) =>
+    `          <th rowspan="2" style="border-right:${line};border-bottom:${line};padding:3px 5px;font-size:12.5px;text-align:${align};font-weight:700;">${label}</th>`;
+  const td = (value, align, last = false, extra = "") =>
+    `          <td style="${last ? "" : `border-right:${line};`}padding:0 5px;font-size:12.5px;line-height:1.7;text-align:${align};vertical-align:top;${extra}">${value}</td>`;
+  const widths = [38, ...(code ? [60] : []), null, 52, 60, 62, 36];
+  const blank = widths.map((_, i) => {
+    const border = i < widths.length - 1 ? `border-right:${line};` : "";
+    const height = i === 0 ? "height:{{ filler if filler > 0 else 0 }}px;" : "";
+    return `          <td style="${border}padding:0;${height}"></td>`;
+  });
+  return [
+    `    <table style="width:100%;border-collapse:collapse;table-layout:fixed;">`,
+    `      <colgroup>${widths.map((w) => (w ? `<col style="width:${w}px;">` : "<col>")).join("")}</colgroup>`,
+    `      <thead>`,
+    `        <tr>`,
+    th("S.No.", "center"),
+    ...(code ? [th("Code", "center")] : []),
+    th("DESCRIPTION OF GOODS", "left"),
+    th("Qty.", "center"),
+    th("Rate.", "center"),
+    `          <th colspan="2" style="border-bottom:${line};padding:0;font-size:12.5px;text-align:center;font-weight:700;">Amount</th>`,
+    `        </tr>`,
+    `        <tr>`,
+    `          <th style="border-right:${line};border-bottom:${line};padding:0 0 0 5px;font-size:12.5px;text-align:left;font-weight:700;">Rs.</th>`,
+    `          <th style="border-bottom:${line};padding:0 0 0 5px;font-size:12.5px;text-align:left;font-weight:700;">P.</th>`,
+    `        </tr>`,
+    `      </thead>`,
+    `      <tbody>`,
+    `        {% for item in items %}`,
+    `        <tr>`,
+    td("{{ loop.index }}", "center"),
+    ...(code ? [td("{{ item.code }}", "center", false, "overflow-wrap:anywhere;")] : []),
+    td("{{ item.name }}", "left", false, "overflow-wrap:anywhere;"),
+    td("{{ item.qty }}", "center"),
+    td("{{ item.rate | rupees }}", "center"),
+    td("{{ (item.qty * item.rate) | rupees }}", "right"),
+    td("{{ (item.qty * item.rate) | paise }}", "right", true),
+    `        </tr>`,
+    `        {% endfor %}`,
+    `        {% set filler = 300 - 21.25 * (items | length) %}`,
+    `        <tr>`,
+    ...blank,
+    `        </tr>`,
+    `        <tr>`,
+    `          <td colspan="${code ? 5 : 4}" style="border-top:${line};text-align:right;font-weight:700;font-size:13px;padding:4px 8px;">TOTAL</td>`,
+    `          <td style="border-top:${line};border-right:${line};text-align:right;font-weight:700;padding:4px 5px;">{{ totals.grand | rupees }}</td>`,
+    `          <td style="border-top:${line};text-align:right;font-weight:700;padding:4px 5px;">{{ totals.grand | paise }}</td>`,
+    `        </tr>`,
+    `      </tbody>`,
+    `    </table>`,
+  ].join("\n");
+}
+
 export const PREMNATH_LAYOUT = `<div style="font-family:Arial,Helvetica,sans-serif;color:#1a1a1a;">
   <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:2px;">
     <span>Bill/Cash Memo</span><span>Mob: {{ business.phone }}</span>
@@ -75,7 +139,6 @@ export const PREMNATH_LAYOUT = `<div style="font-family:Arial,Helvetica,sans-ser
   <div style="text-align:center;font-size:48px;font-weight:800;letter-spacing:1px;line-height:1;margin:2px 0 4px;">{{ business.name }}</div>
   {% if custom.deals_in %}<div style="text-align:center;font-size:12.5px;line-height:1.35;margin:0 auto;max-width:440px;font-weight:600;">{{ custom.deals_in }}</div>{% endif %}
   <div style="text-align:center;font-size:12.5px;font-weight:600;margin-top:2px;">Add:.{{ business.address }}</div>
-  {% if business.taxid %}<div style="text-align:center;font-size:12.5px;font-weight:700;margin-top:2px;">GSTN: {{ business.taxid }}</div>{% endif %}
 
   <div style="display:flex;justify-content:space-between;align-items:baseline;font-size:15px;margin:10px 0 6px;">
     <span>No. <span style="font-weight:700;font-size:20px;letter-spacing:2px;">{{ invoice.number }}</span></span>
@@ -89,48 +152,14 @@ export const PREMNATH_LAYOUT = `<div style="font-family:Arial,Helvetica,sans-ser
     </div>
     <div style="display:flex;align-items:baseline;font-size:13px;font-weight:700;padding:6px 10px 8px;border-bottom:1.5px solid #000;">Address<span style="flex:1;margin-left:6px;">{{ client.address }}</span></div>
 
-    <table style="width:100%;border-collapse:collapse;table-layout:fixed;">
-      <thead>
-        <tr>
-          <th style="border-right:1.5px solid #000;border-bottom:1.5px solid #000;padding:3px 5px;font-size:12.5px;width:38px;text-align:center;font-weight:700;">S.No.</th>
-          <th style="border-right:1.5px solid #000;border-bottom:1.5px solid #000;padding:3px 5px;font-size:12.5px;width:60px;text-align:center;font-weight:700;">Code</th>
-          <th style="border-right:1.5px solid #000;border-bottom:1.5px solid #000;padding:3px 5px;font-size:12.5px;text-align:left;font-weight:700;">DESCRIPTION OF GOODS</th>
-          <th style="border-right:1.5px solid #000;border-bottom:1.5px solid #000;padding:3px 5px;font-size:12.5px;width:52px;text-align:center;font-weight:700;">Qty.</th>
-          <th style="border-right:1.5px solid #000;border-bottom:1.5px solid #000;padding:3px 5px;font-size:12.5px;width:60px;text-align:center;font-weight:700;">Rate.</th>
-          <th style="border-bottom:1.5px solid #000;padding:0;font-size:12.5px;width:98px;">
-            <div style="border-bottom:1.5px solid #000;text-align:center;font-weight:700;">Amount</div>
-            <div style="display:flex;"><span style="flex:1;text-align:left;padding-left:5px;font-weight:700;">Rs.</span><span style="width:36px;border-left:1.5px solid #000;text-align:left;padding-left:5px;font-weight:700;">P.</span></div>
-          </th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr>
-          <td style="border-right:1.5px solid #000;padding:3px 5px;font-size:12.5px;text-align:center;vertical-align:top;height:300px;line-height:1.7;">{% for item in items %}{{ loop.index }}<br>{% endfor %}</td>
-          <td style="border-right:1.5px solid #000;padding:3px 5px;font-size:12.5px;text-align:center;vertical-align:top;line-height:1.7;">{% for item in items %}{{ item.code }}<br>{% endfor %}</td>
-          <td style="border-right:1.5px solid #000;padding:3px 5px;font-size:12.5px;text-align:left;vertical-align:top;line-height:1.7;">{% for item in items %}{{ item.name }}<br>{% endfor %}</td>
-          <td style="border-right:1.5px solid #000;padding:3px 5px;font-size:12.5px;text-align:center;vertical-align:top;line-height:1.7;">{% for item in items %}{{ item.qty }}<br>{% endfor %}</td>
-          <td style="border-right:1.5px solid #000;padding:3px 5px;font-size:12.5px;text-align:center;vertical-align:top;line-height:1.7;">{% for item in items %}{{ item.rate | rupees }}<br>{% endfor %}</td>
-          <td style="padding:0;font-size:12.5px;vertical-align:top;">
-            <div style="display:flex;height:100%;">
-              <span style="flex:1;text-align:right;padding:3px 5px;line-height:1.7;">{% for item in items %}{{ (item.qty * item.rate) | rupees }}<br>{% endfor %}</span>
-              <span style="width:36px;border-left:1.5px solid #000;text-align:right;padding:3px 5px;line-height:1.7;">{% for item in items %}{{ (item.qty * item.rate) | paise }}<br>{% endfor %}</span>
-            </div>
-          </td>
-        </tr>
-        <tr>
-          <td colspan="5" style="border-top:1.5px solid #000;text-align:right;font-weight:700;font-size:13px;padding:4px 8px;">TOTAL</td>
-          <td style="border-top:1.5px solid #000;padding:0;">
-            <div style="display:flex;"><span style="flex:1;text-align:right;padding:4px 5px;font-weight:700;">{{ totals.grand | rupees }}</span><span style="width:36px;border-left:1.5px solid #000;text-align:right;padding:4px 5px;font-weight:700;">{{ totals.grand | paise }}</span></div>
-          </td>
-        </tr>
-      </tbody>
-    </table>
+${premnathItemsTable()}
   </div>
 
   <div style="display:flex;justify-content:space-between;align-items:flex-end;margin-top:8px;">
     <div style="font-size:12.5px;font-weight:700;line-height:1.6;">
       {% if custom.account_no %}<div>A/c No.: {{ custom.account_no }}</div>{% endif %}
       {% if custom.ifsc %}<div>IFSC: {{ custom.ifsc }}</div>{% endif %}
+      {% if business.taxid %}<div>GSTN: {{ business.taxid }}</div>{% endif %}
       <div style="margin-top:6px;">E.&amp;.O.E</div>
     </div>
     <div style="text-align:right;">

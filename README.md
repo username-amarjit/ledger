@@ -165,14 +165,16 @@ Open the site, sign in, and you'll see **"Set up your data repository"**:
 The old single-file app stored everything as one JSON blob — in Supabase (table `app_data`, column `data`) or in the browser (`localStorage["invoice-app-data-v2"]`).
 
 1. **Export the old data** (leave the old app untouched until you've verified the new one):
-   - *Supabase:* Dashboard → SQL Editor → run `select user_id, data from app_data;` → copy the result as JSON (or click the `data` cell and copy its value) and save it as `old-data.json`.
+   - *Supabase:* Dashboard → Table Editor → `app_data` → select the row and copy it as SQL or JSON (or SQL Editor → `select user_id, data from app_data;` → copy the result) and save it as `old-data.json`. The tool reads a SQL `INSERT` statement, JSON or CSV.
    - *Browser (local mode):* open the old app, press F12 → Console → `copy(localStorage.getItem('invoice-app-data-v2'))` → paste into a file `old-data.json`.
 2. **Convert** (from this folder):
    ```bash
    node tools/migrate-from-v2.mjs old-data.json --dry-run     # shows what will be imported
    node tools/migrate-from-v2.mjs old-data.json --out migration
    ```
-   Several files can be given at once (they're merged by record id). The tool keeps all ids, keeps your **templates' designs exactly as they are** (including your own PREMNATH edits), splits invoices into financial-year files, freezes each invoice against its template as it is today, and reports anything odd (duplicate invoice numbers, invoices whose template was deleted, missing dates).
+   Several files can be given at once (they're merged by record id). The tool keeps all ids, keeps your **templates' designs** (including your own PREMNATH edits), splits invoices into financial-year files, freezes each invoice against its template as it is today, and reports anything odd (duplicate invoice numbers, invoices whose template was deleted, missing dates, stored totals that don't match the items). It also makes two corrections and lists them:
+   - **Item rows:** designs that printed the items column by column (the original PREMNATH design and copies of it) are rewritten to one table row per item. Before, a description that wrapped onto two lines pushed every later description out of line with its quantity, rate and amount. The rest of each design is left as it was.
+   - **Prefix "."**: the old app couldn't save an empty number prefix, so "." was used instead; it becomes "no prefix" (so the next PREMNATH bill after 338 is suggested as 339).
 3. **Commit the result** to the private `ledger-data` repository — either with Git:
    ```bash
    git clone https://github.com/YOUR-GITHUB-USERNAME/ledger-data.git
@@ -184,7 +186,7 @@ The old single-file app stored everything as one JSON blob — in Supabase (tabl
 5. Sign in to the new app and check templates, customers, history and a few PDFs.
 6. When you're satisfied, pause or delete the old Supabase project.
 
-> The old app kept no template history, so migrated invoices are frozen against each template **as it is at migration time**.
+> The old app kept no template history, so migrated invoices are frozen against each template **as it is at migration time** (with the item-row correction above).
 
 ## Secrets and settings reference
 
@@ -262,7 +264,9 @@ Example:
 <b>Total {{ totals.grand | rupees }}.{{ totals.grand | paise }}</b>
 ```
 
-**Starting designs.** *Start from a built-in design* offers **Default**, **PREMNATH (Bill / Cash Memo)** and **Classic (bordered GST style)**. Choosing one copies its markup into the form; edit freely after that. The built-in PREMNATH design shows the business GSTN under the address and the customer's GSTIN on the second "M/S." line when they're filled in.
+**Starting designs.** *Start from a built-in design* offers **Default**, **PREMNATH (Bill / Cash Memo)** and **Classic (bordered GST style)**. Choosing one copies its markup into the form; edit freely after that. The built-in PREMNATH design prints the business GSTN in the footer under IFSC, and the customer's GSTIN on the second "M/S." line, when they're filled in.
+
+**List items one row per item.** Put the loop around the table row — `{% for item in items %}<tr><td>{{ item.name }}</td>…</tr>{% endfor %}` — rather than looping inside each column with `<br>` between values. With one loop per column, a description that wraps onto a second line pushes the rest of that column out of line with its amounts. The built-in designs all work this way. To keep a fixed-height item area (like PREMNATH's 300px bill book), add a blank row after the loop, as the PREMNATH design does.
 
 **Styling.** Designs can use inline styles, `<style>` blocks, and the original `.pv-*` classes (defined in `invoice.css`). Images (e.g. a logo) should be embedded as `data:` URLs. The invoice page is rendered at a fixed width (the same width as the original desktop preview), so the preview, the PDF and every device look the same; printing reflows to the paper width.
 
@@ -296,7 +300,7 @@ The pill at the top shows the state: **Loading… · Up to date · Saving… · 
 
 **Offline / errors.** If the network, GitHub or your session fails during a save, nothing is reported as saved, your edits stay on screen, and the message says what happened. If an answer was lost after GitHub committed the change, the app detects that and reports it as saved (pressing Save again never creates a duplicate).
 
-**Invoice numbers** continue from the highest number used by that template (keeping zero-padding, e.g. `INV-009 → INV-010`, `332 → 333`). Within a financial year a template can't reuse a number (including invoices in *Recently deleted*). *Delete forever* frees the number.
+**Invoice numbers** continue from the highest number already used with the template's prefix, keeping zero-padding (e.g. `INV-009 → INV-010`, `338 → 339`). The prefix defines the numbering series: templates with the same prefix share it, so two PREMNATH designs without a prefix continue the same bill book. A number can be used only once per financial year, whichever template used it (including invoices in *Recently deleted*); give different businesses different prefixes. *Delete forever* frees the number.
 
 ## Backup and recovery using Git
 
@@ -377,7 +381,7 @@ Cost: **₹0**.
 | "…token doesn't have access…" / "repository or branch not found" | Check `GITHUB_OWNER`/`GITHUB_REPO`/`GITHUB_BRANCH` and that the token includes `ledger-data` with Contents read & write. |
 | "A data file can't be read" | [Restore the last good version](#backup-and-recovery-using-git) of the named file. |
 | Download PDF fails | Use **Print → Save as PDF** (also gives selectable text). |
-| Long item descriptions push PREMNATH rows out of line | The PREMNATH design stacks each column separately; keep descriptions to one line or shorten them. |
+| Item rows don't line up when a description wraps | The design loops inside each column; change it to one table row per item (see [How invoice templates work](#how-invoice-templates-work)). The migration tool does this automatically for the old PREMNATH designs. |
 
 ## Project structure
 
