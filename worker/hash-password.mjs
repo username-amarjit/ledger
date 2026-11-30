@@ -1,13 +1,15 @@
 #!/usr/bin/env node
-// Creates the USERS secret for the Ledger Worker: everyone who may sign in,
-// as ONE line of JSON.
+// Creates the USERS secret for the Ledger Worker: the emergency admins (usually
+// just you), as ONE line of JSON. Everyone else is invited from the app
+// (Settings → People) and doesn't belong here.
 //
 //   node hash-password.mjs              (run in the worker folder)
 //
-// Asks for each person's username, name, email and password, prints the USERS
+// Asks for each admin's username, name, email and password, prints the USERS
 // line and offers to store it on Cloudflare (runs `npx wrangler secret put
 // USERS` in this folder). USERS always replaces the whole list, so to add or
-// remove someone or change a password, run this again and enter everyone.
+// remove an emergency admin or change their password, run this again and
+// enter all of them.
 //
 //   node hash-password.mjs amar "Amar" amar@example.com
 //       same, with the first person's details filled in
@@ -142,8 +144,9 @@ if (passwordFromStdin) {
 
 // ------------------------------------------------------------ interactive mode
 
-console.log("Ledger sign-in users");
-console.log("USERS always holds the complete list, so enter everyone who should be able to sign in.");
+console.log("Ledger emergency admins (the USERS secret)");
+console.log("Enter yourself (and any other emergency admin). USERS always holds the complete list of them.");
+console.log("Everyone else is invited from the app: Settings → People → Invite someone.");
 
 const users = {};
 for (let n = 1; ; n++) {
@@ -169,7 +172,7 @@ for (let n = 1; ; n++) {
     console.log("    The passwords don't match. Try again.");
   }
   users[username] = { name, email, hash: await hashPassword(password) };
-  if (!(await askYesNo("\nAdd another person? [y/N]: ", false))) break;
+  if (!(await askYesNo("\nAdd another emergency admin? [y/N]: ", false))) break;
 }
 
 const line = JSON.stringify(users);
@@ -199,7 +202,7 @@ const exitCode = await new Promise((resolve) => {
   child.stdin.end(line);
 });
 if (exitCode === 0) {
-  console.log("\nSaved. Sign-in uses the new list right away; everyone signs in again with the password entered here.");
+  console.log("\nSaved. Sign-in uses the new list right away; the admins listed sign in again with the password entered here. People invited from the app aren't affected.");
 } else {
   console.log(`\nWrangler couldn't save it (see the message above). Fix that (for example run "npx wrangler login"), then:\n${manualHelp}`);
   process.exit(1);

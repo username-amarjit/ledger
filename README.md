@@ -1,8 +1,10 @@
 # Ledger
 
-A small invoice app for two trusted users. The app is a static site on **GitHub Pages**, data is plain JSON in a **private GitHub repository** (every save is a Git commit), and a tiny **Cloudflare Worker** handles sign-in and holds the GitHub credential so it never reaches the browser.
+A small invoice app for a business and a few trusted people. The app is a static site on **GitHub Pages**, data is plain JSON in a **private GitHub repository** (every save is a Git commit), and a tiny **Cloudflare Worker** handles sign-in, decides who may see what, sends invoice emails, and holds the GitHub credential so it never reaches the browser.
 
-Templates use Jinja-style (Nunjucks) designs, invoices are rendered on demand, and PDFs are generated on your device and downloaded — they are never stored.
+Templates use Jinja-style (Nunjucks) designs, invoices are rendered on demand, and PDFs are generated on your device: downloaded, printed, emailed or shared on WhatsApp, and never stored.
+
+An **admin** sees everything, invites people from the app and shares templates, customers, invoices and sending connections with them; everyone else sees only their own data and what's shared with them. Admins sign in with a **passkey** or an **Authenticator app** code as a second step.
 
 ---
 
@@ -11,41 +13,45 @@ Templates use Jinja-style (Nunjucks) designs, invoices are rendered on demand, a
 1. [How it works](#how-it-works)
 2. [What you need](#what-you-need)
 3. [Setting up a new installation](#setting-up-a-new-installation)
-4. [Moving from the old Ledger (migration)](#moving-from-the-old-ledger-migration)
-5. [Secrets and settings reference](#secrets-and-settings-reference)
-6. [Users: add, remove, change password](#users-add-remove-change-password)
-7. [Data files](#data-files)
-8. [How invoice templates work](#how-invoice-templates-work)
-9. [How custom fields work](#how-custom-fields-work)
-10. [Saving, commits and conflicts](#saving-commits-and-conflicts)
-11. [Finding invoices and GST totals](#finding-invoices-and-gst-totals)
-12. [Backup and recovery using Git](#backup-and-recovery-using-git)
-13. [Local development and tests](#local-development-and-tests)
-14. [Deploying updates](#deploying-updates)
-15. [Security notes](#security-notes)
-16. [Free-tier limits](#free-tier-limits)
-17. [Troubleshooting](#troubleshooting)
-18. [Project structure](#project-structure)
+4. [Upgrading an installation from before users and sending](#upgrading-an-installation-from-before-users-and-sending)
+5. [Moving from the old Ledger (migration)](#moving-from-the-old-ledger-migration)
+6. [Secrets and settings reference](#secrets-and-settings-reference)
+7. [People, roles and sharing](#people-roles-and-sharing)
+8. [Sign-in security: passkeys, Authenticator, recovery codes](#sign-in-security-passkeys-authenticator-recovery-codes)
+9. [Sending invoices by email and WhatsApp](#sending-invoices-by-email-and-whatsapp)
+10. [Data files](#data-files)
+11. [How invoice templates work](#how-invoice-templates-work)
+12. [How custom fields work](#how-custom-fields-work)
+13. [Saving, commits and conflicts](#saving-commits-and-conflicts)
+14. [Finding invoices and GST totals](#finding-invoices-and-gst-totals)
+15. [Backup and recovery using Git](#backup-and-recovery-using-git)
+16. [Local development and tests](#local-development-and-tests)
+17. [Deploying updates](#deploying-updates)
+18. [Security notes](#security-notes)
+19. [Free-tier limits](#free-tier-limits)
+20. [Troubleshooting](#troubleshooting)
+21. [Project structure](#project-structure)
 
 ---
 
 ## How it works
 
 ```
- Browser (2 users)                       Cloudflare (free)                    GitHub
+ Browser (admin + invited people)        Cloudflare (free)                    GitHub
 ┌──────────────────────────────┐ HTTPS  ┌─────────────────────────────┐    ┌──────────────────────────┐
-│ GitHub Pages  (this repo)    │ Bearer │ Worker "ledger-api"         │PAT │ ledger-data  (PRIVATE)   │
-│  index.html, js/, styles     │───────▶│  sign-in, sessions (KV)     │───▶│  data/settings.json      │
-│  store.js   — data layer     │        │  read/write data files only │    │  data/templates.json     │
-│  render worker — Nunjucks    │◀───────│  commit author = signed-in  │◀───│  data/customers.json     │
-│  sandboxed preview, PDF      │  JSON  │  user; GitHub token secret  │    │  data/invoices/<FY>.json │
-└──────────────────────────────┘        └─────────────────────────────┘    └──────────────────────────┘
+│ GitHub Pages  (this repo)    │session │ Worker "ledger-api"         │PAT │ ledger-data  (PRIVATE)   │
+│  index.html, js/, styles     │───────▶│  sign-in, passkeys, codes   │───▶│  data/settings.json      │
+│  store.js   — data layer     │        │  who sees what; applies     │    │  data/templates.json     │
+│  render worker — Nunjucks    │◀───────│  every change; numbering    │◀───│  data/customers.json     │
+│  sandboxed preview, PDF      │  JSON  │  KV: users, sessions        │    │  data/connections.json   │
+└──────────────────────────────┘        │  Gmail SMTP (TLS) for email │    │  data/invoices/<FY>.json │
+                                        └─────────────────────────────┘    └──────────────────────────┘
 ```
 
 - **Two repositories.** This one (the app — can be public) and a separate **private** data repository. GitHub Pages sites are always public, so business data must never live in the Pages repository.
-- **The Worker is the only server piece.** It checks the password, keeps sessions, and forwards reads/writes of the data files to GitHub using a token that only it knows. It has no business logic.
-- **Every save is one commit** with a readable message (`Create invoice 332`, `Add customer S.E.W Pvt. Ltd.`, `Update PREMNATH template` …) authored by the user who saved. Git history is the audit trail and the backup.
-- **No silent overwrites.** A write only succeeds if the file on GitHub is exactly the version the app last read. If someone else changed the *same* record meanwhile you get a conflict dialog; if they changed a *different* record the app merges automatically.
+- **The Worker is the only server piece.** It checks passwords and second steps, keeps sessions, and is the only thing that reads and writes the data files, using a GitHub token only it knows. The browser asks for changes ("save this invoice", "share this customer with Priya"); the Worker checks the person may do that, applies it to the latest file and commits it. Each person only ever receives the records they're allowed to see.
+- **Every save is one commit** with a readable message (`Create invoice 332`, `Add customer S.E.W Pvt. Ltd.`, `Update PREMNATH template`, `Share customer S.E.W Pvt. Ltd. with Priya`, `Email invoice 332 to accounts@sew.example` …) authored by the person who saved. Git history is the audit trail and the backup.
+- **No silent overwrites.** Every record has a version. A change based on an older version is refused with a conflict dialog; changes to *different* records simply both go through.
 - **Old invoices never change.** When an invoice is first saved, the template's details and design are frozen into it. Later edits to the template, customer, GSTIN, bank details or layout don't alter issued invoices.
 - **Templates are isolated.** Designs run in a background worker and are displayed in a sandboxed frame where scripts can't run, so a design can't reach your session or break the app.
 
@@ -99,15 +105,18 @@ Then store the secrets and deploy. Each `secret put` asks *"Enter a secret value
 
 ```bash
 npx wrangler secret put GITHUB_TOKEN        # paste the token from step 2
-node hash-password.mjs                      # creates the users and saves USERS, see step 4
+node hash-password.mjs                      # your admin account; saves USERS, see step 4
+node -e "process.stdout.write(require('crypto').randomBytes(32).toString('base64'))" | npx wrangler secret put DATA_KEY
 npx wrangler deploy                          # prints https://ledger-api.<something>.workers.dev
 ```
+
+`DATA_KEY` is a random key the Worker uses to encrypt Authenticator secrets and Gmail app passwords. The command above makes one and stores it without showing it. You never need to see it, but **don't replace it later**: a new key makes the stored Authenticator apps and app passwords unreadable, and they'd have to be set up again (passkeys and recovery codes aren't affected).
 
 Open `https://ledger-api.<something>.workers.dev/api/health` — it should show `{"ok":true,"service":"ledger-api"}`.
 
 `wrangler.toml` contains no secrets but is git-ignored because it's specific to your installation; keep a copy somewhere safe.
 
-### 4. Create the two users
+### 4. Create your admin account
 
 From the `worker` folder run:
 
@@ -115,12 +124,14 @@ From the `worker` folder run:
 node hash-password.mjs
 ```
 
-It asks for each person in turn: a username (used to sign in), a display name, an optional email (used as the Git commit author; use your GitHub account's email if you want commits linked to your profile) and a password, typed twice and shown as `*` (at least 12 characters; four random words work well). Answer **y** to *"Add another person?"* for the second user.
+This creates the **emergency admin** account(s) in the `USERS` secret: normally just you. Everyone else is invited from the app later ([People, roles and sharing](#people-roles-and-sharing)), so they choose their own passwords and you never handle them.
 
-It then prints the `USERS` value, **one line** of JSON listing everyone, for example:
+It asks for a username (used to sign in), a display name, an optional email (used as the Git commit author; use your GitHub account's email if you want commits linked to your profile) and a password, typed twice and shown as `*` (at least 12 characters; four random words work well). Answer **N** to *"Add another emergency admin?"* unless a second person should be able to recover the installation from the command line.
+
+It then prints the `USERS` value, **one line** of JSON, for example:
 
 ```
-{"amar":{"name":"Amar","email":"amar@example.com","hash":"pbkdf2-sha256$30000$…"},"priya":{"name":"Priya","email":"","hash":"pbkdf2-sha256$30000$…"}}
+{"amar":{"name":"Amar","email":"amar@example.com","hash":"pbkdf2-sha256$30000$…"}}
 ```
 
 and offers to save it on Cloudflare. Press **Enter** (yes) and it runs `npx wrangler secret put USERS` for you; wait for *"Success! Uploaded secret USERS"*. To save it yourself instead, run `npx wrangler secret put USERS` and paste that whole line: Wrangler keeps only the first line of whatever you paste, so it must be one line.
@@ -139,20 +150,38 @@ The workflow runs the tests, copies only the app files, writes your API URL into
 
 ### 6. First sign-in
 
-Open the site, sign in, and you'll see **"Set up your data repository"**:
+Open the site and sign in with the account from step 4. Because you're an admin, Ledger first asks you to **set up a second sign-in step**: add a passkey on this device (fingerprint, face or screen lock) and/or scan a QR code with Google Authenticator or a similar app. You then get **10 recovery codes**: print them or save them somewhere safe away from your phone. See [Sign-in security](#sign-in-security-passkeys-authenticator-recovery-codes).
 
-- **New user:** click *Set up data repository* (optionally with the PREMNATH starter template). Ledger creates `data/settings.json` and `data/templates.json` with a commit each.
+Then you'll see **"Set up your data repository"**:
+
+- **New installation:** click *Set up data repository* (optionally with the PREMNATH starter template). Ledger creates `data/settings.json` and `data/templates.json` with a commit each.
 - **Coming from the old Ledger:** don't click it — follow [the migration](#moving-from-the-old-ledger-migration) first.
 
 ### 7. Check everything works
 
 - [ ] `ledger-data` is private: open `https://github.com/YOUR-GITHUB-USERNAME/ledger-data` in a private/incognito window and you get *404*. (The Worker also refuses to read or write while it's public.)
-- [ ] Both users can sign in; a wrong password is refused.
+- [ ] You can sign in with password + passkey or Authenticator code; a wrong password or code is refused.
 - [ ] Add a customer → a commit `Add customer …` appears in `ledger-data` on GitHub.
 - [ ] Create and save an invoice → commit `Create invoice …`; the file `data/invoices/<year>.json` appears.
 - [ ] Download PDF and Print both work; nothing new appears in the repository.
-- [ ] Open the app on a second device, sign in as the other user, and see the same data.
+- [ ] **Settings → People:** invite someone, open the link in a private window, choose a password. They see none of your data until you share something with them.
+- [ ] Optional: add a Gmail connection and use **Send test email** ([Sending invoices](#sending-invoices-by-email-and-whatsapp)).
 - [ ] Log out → the sign-in screen returns.
+
+## Upgrading an installation from before users and sending
+
+If your Ledger was set up before people, passkeys and sending existed (the Worker's `/api/health` works but the app has no **Settings** tab), upgrade like this. Your data needs no changes: everything already in the repository becomes yours (the first admin in `USERS`), and only you see it until you share it.
+
+1. Get the new code (`git pull` in your copy of the `ledger` repository, or download it).
+2. In `worker/`, add the encryption key (once, see [step 3](#3-deploy-the-worker-cloudflare)):
+   ```bash
+   node -e "process.stdout.write(require('crypto').randomBytes(32).toString('base64'))" | npx wrangler secret put DATA_KEY
+   ```
+3. Optional: if `USERS` lists other people besides you, they can stay (they become emergency admins), or you can remove them by running `node hash-password.mjs` with just yourself and invite them from the app instead, as ordinary users or admins.
+4. Deploy the Worker **and** the app together: `npx wrangler deploy` in `worker/`, then push to `main` (the Pages workflow publishes the app). Until both are updated the app says *"The Ledger server (Cloudflare Worker) is older than this app"*, and nothing is saved.
+5. Sign in: you'll be asked to set up a passkey or Authenticator app and to keep your recovery codes. Then invite people and set up sending.
+
+Your `wrangler.toml` keeps working as it is; the new settings are optional (see `wrangler.toml.example`).
 
 ## Moving from the old Ledger (migration)
 
@@ -189,11 +218,15 @@ The old single-file app stored everything as one JSON blob — in Supabase (tabl
 | Name | Where | Secret? | Purpose |
 |---|---|---|---|
 | `GITHUB_TOKEN` | Cloudflare Worker secret | **Yes** | Fine-grained token: `ledger-data` only, Contents read & write |
-| `USERS` | Cloudflare Worker secret | **Yes** | Usernames, display names, emails, password hashes |
+| `USERS` | Cloudflare Worker secret | **Yes** | Emergency admins: usernames, display names, emails, password hashes |
+| `DATA_KEY` | Cloudflare Worker secret | **Yes** | 32 random bytes (base64) that encrypt Authenticator secrets and Gmail app passwords stored in KV |
 | `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_BRANCH` | `worker/wrangler.toml` | No | Which repository holds the data |
-| `ALLOWED_ORIGINS` | `worker/wrangler.toml` | No | Site(s) allowed to call the API, e.g. `https://you.github.io` |
+| `ALLOWED_ORIGINS` | `worker/wrangler.toml` | No | Site(s) allowed to call the API, e.g. `https://you.github.io`; passkeys are tied to this host name |
 | `SESSION_TTL_HOURS` / `REMEMBER_TTL_DAYS` | `worker/wrangler.toml` | No | Session length (12 h / 30 days with "Keep me signed in") |
-| `SESSIONS` (KV) | `worker/wrangler.toml` | No | Session store |
+| `REQUIRE_ADMIN_MFA` | `worker/wrangler.toml` (optional) | No | `"true"` (default): admins must use a passkey or Authenticator app. `"false"` turns the requirement off (not recommended) |
+| `EMAIL_DAILY_LIMIT` | `worker/wrangler.toml` (optional) | No | Emails each person may send per day (default 100) |
+| `LEGACY_OWNER` | `worker/wrangler.toml` (optional) | No | Who owns records saved before Ledger had users (default: the first admin in `USERS`) |
+| `SESSIONS` (KV) | `worker/wrangler.toml` | No | Sessions, invited people, invites, passkeys, sign-in challenges, encrypted app passwords |
 | `LOGIN_LIMITER`, `API_LIMITER` | `worker/wrangler.toml` | No | Sign-in brute-force protection, API throttle |
 | `LEDGER_API_URL` | App repo → Actions **variable** | No | Worker URL written into `config.js` + CSP |
 
@@ -201,13 +234,96 @@ Nothing secret is stored in either repository, in the app's JavaScript, or in th
 
 **Rotating the GitHub token** (yearly, or if it may have leaked): create a new token as in step 2, run `npx wrangler secret put GITHUB_TOKEN` in `worker/`, then delete the old token on GitHub. No redeploy needed. If the token expires, the app shows *"The server's GitHub token is invalid or expired"* and nothing is saved until it's replaced.
 
-## Users: add, remove, change password
+## People, roles and sharing
 
-The `USERS` secret is always the complete list of people who can sign in. To add or remove someone, or change a password, run `node hash-password.mjs` again in the `worker` folder and enter **everyone** who should have access (each person types their own password; re-entering the same one is fine), then let it save. No redeploy is needed.
+Everyone signs in with their own username and password. There are two roles:
 
-Saving a new list **immediately ends existing sessions** for everyone in it and for anyone left out, on every device; everyone signs in again. To sign everyone out (e.g. a lost phone), just run it again.
+| | **Admin** | **User** |
+|---|---|---|
+| Sees | everything | their own templates, customers, invoices and connections, plus what an admin shared with them |
+| Changes | everything | only their own records |
+| Shared records | | can **use** them (bill from a shared template, pick a shared customer, view, print or send a shared invoice, send through a shared connection) but not change or delete them |
+| People and sharing | invites people, shares records, resets passwords and 2-step sign-in | — |
+| 2-step sign-in | required | optional |
 
-If you kept the printed line, you can also edit it by hand (it must stay valid one-line JSON) and save it with `npx wrangler secret put USERS`. Cloudflare never shows secrets again. The hashes aren't passwords, but keep the line private.
+**Invite someone:** *Settings → People → Invite someone*: name, username, optional email (their Git commit author) and role → **Create invite link**. Send the link to them (WhatsApp, email…). It works once and expires after 7 days; they open it, choose their own password (12+ characters) and are signed in. Until then they're listed as *invite not used yet* (use *New invite link* if it expired).
+
+**Share (assign) records:** every template, customer, invoice (History) and connection has a **Share…** button for admins. Tick the people who should be able to use it. This works for anyone's records: share your own, or one person's customer with another person. Sharing is recorded as a commit (`Share customer S.E.W Pvt. Ltd. with Priya`) and doesn't change the record itself. Untick to stop sharing.
+
+**Who owns what:** whoever creates a record owns it. Admins see an owner label on other people's records and can filter History by person. Records saved before Ledger had users belong to the first admin in `USERS`.
+
+**Invoice numbers with shared templates:** a template's owner keeps one **bill book** per financial year. Everyone invoicing from that template draws the next number from it, so a shared PREMNATH template continues 339, 340 … whoever creates the bill. The Worker suggests the number and refuses a number already used in that book (even one the person can't see), offering the next free one.
+
+**Manage people** (*Settings → People*, admins only):
+
+- **Password reset link:** a new single-use link to choose a new password (the old one keeps working until the link is used). If they use 2-step sign-in, it's still asked.
+- **Reset 2-step:** removes their passkeys, Authenticator app and recovery codes and signs them out everywhere (lost phone).
+- **Make admin / Make user**, **Disable / Enable** (signed out at once; their data stays) and **Remove** (can't sign in any more; everything they created stays in Ledger and can be shared with others).
+
+**Your own account:** *Settings → Your account* changes your password and has **Sign out on all devices**.
+
+**Emergency admins (`USERS`):** the accounts in the `USERS` secret are always admins and can't be disabled or removed from the app, so you can't lock yourself out by mistake. Their passwords are changed only with `node hash-password.mjs` in `worker/`, which always rewrites the whole `USERS` list (enter every emergency admin again) and signs them out everywhere. Keep this to yourself, or one more trusted person; invite everyone else.
+
+## Sign-in security: passkeys, Authenticator, recovery codes
+
+Admins must set up at least one second step (passkey or Authenticator app) at their first sign-in; until then their session can do nothing else. Users can add them too in *Settings → Sign-in security*, and then they're asked for them as well.
+
+- **Passkeys:** *Add a passkey on this device* uses the phone's or laptop's fingerprint, face or screen lock. Android and Chrome keep it in **Google Password Manager** (available on your other devices signed in to the same Google account), iPhone and Mac in **iCloud Keychain**, Windows in **Windows Hello**. To sign in, click **Sign in with a passkey** on the sign-in screen: no password needed, since the passkey itself needs your fingerprint or PIN. A passkey can also be used as the second step after a password.
+- **Authenticator app:** *Set up an Authenticator app* shows a QR code for **Google Authenticator** (or Microsoft Authenticator, 1Password …). Scan it, type the 6-digit code to confirm, and from then on sign in with your password plus the current code. Each code works once.
+- **Recovery codes:** with your first passkey or Authenticator you get 10 one-time codes like `k7mqz-4tw2p`. Print them or keep them somewhere safe that isn't your phone. Each one replaces a passkey or Authenticator code once: type it into the code box at the second step. *Make new recovery codes* replaces the whole set.
+
+Passkeys belong to the site's address (`YOUR-GITHUB-USERNAME.github.io`). If you ever move Ledger to another domain, add them again there.
+
+**Lost phone:**
+
+1. Sign in with your password and a **recovery code**. In *Settings → Sign-in security*, add a new passkey or set up the Authenticator again first, then remove the lost passkey (an admin always keeps at least one), and click **Sign out on all devices**.
+2. No recovery code? **Another admin** can use *Settings → People → Reset 2-step* for you.
+3. The only admin, with no recovery codes: from the `worker` folder, clear your stored second steps and set a new password (this also signs out every device):
+   ```bash
+   npx wrangler kv key delete "user:YOUR-USERNAME" --binding SESSIONS --remote
+   node hash-password.mjs
+   ```
+   Then sign in and set up a passkey or Authenticator again. (Only emergency admins can be recovered this way; their identity lives in `USERS`, and the KV record only holds sign-in extras.)
+
+## Sending invoices by email and WhatsApp
+
+Invoices can be emailed as a PDF attachment from a Gmail account or shared on WhatsApp. Sending is always manual, and the PDF is made on your device for that send and never stored.
+
+### Connections
+
+*Settings → Connections* lists where invoices are sent from. Admins can share a connection like any other record. People it's shared with can send through it but never see or change its password.
+
+**Email (Gmail).** Use a Gmail account just for sending invoices (for example `premnath.invoices@gmail.com`): an app password can also read that mailbox, so don't use your personal one.
+
+1. Sign in to that Google account and turn on **2-Step Verification** (Google Account → Security).
+2. Open <https://myaccount.google.com/apppasswords>, create an app password named `Ledger` and copy the 16 letters.
+3. In Ledger: *Add a connection* → **Email (Gmail)**, a name (e.g. `PREMNATH Gmail`), the Gmail address, a sender name (e.g. `PREMNATH`), optionally a different reply-to address, and paste the app password → **Save connection**.
+4. **Send test email** (sent to your own email address by default) to check it works.
+
+The app password is encrypted with `DATA_KEY` and stored in Cloudflare KV, never in Git, and it's never sent back to the browser (the list only shows *app password saved*). To change it, *Edit* the connection and paste a new one; deleting the connection deletes it. If Google stops accepting it (password changed, app password revoked), sending says so: create a new app password and paste it in. Sent emails appear in that Gmail account's *Sent* folder.
+
+**WhatsApp.** A WhatsApp connection is just a name and a note (e.g. *PREMNATH WhatsApp Business on Amar's phone*); the actual sending happens in WhatsApp on your phone or computer, because automatic WhatsApp sending needs Meta's paid Business API.
+
+### Defaults: template picks how, customer picks who
+
+- **Template → Sending:** the email connection, the email subject and message, the WhatsApp connection and message used for invoices from that template. Texts use the same fields and filters as the design, e.g. `Bill {{ invoice.number }} from {{ business.name }} — {{ totals.grand | money }}`. Leave a text empty for the standard wording:
+  - Subject: `Invoice {{ invoice.number }} from {{ business.name }}`
+  - Message: *Dear {{ client.name }}, Please find attached invoice {{ invoice.number }} dated {{ invoice.date | date }} for {{ totals.grand | money }}. Thank you, {{ business.name }}*
+  - WhatsApp: `Invoice {{ invoice.number }} from {{ business.name }} for {{ totals.grand | money }}. The PDF is attached.`
+- **Customer:** *Send invoices to (email)* (several addresses separated by commas; empty = the customer's Email), *CC* and *WhatsApp number* (a 10-digit number is taken as Indian, +91).
+
+### Sending
+
+Save the invoice, then click **Send…** in the editor (or *Send…* on the invoice in History). Everything is filled in from the defaults and can be changed for this one send: another connection, other or extra recipients, a different subject or message.
+
+- **Email tab:** check From, To, CC, Subject and Message → **Send email**. The status shows *Sent to … · commit …* only after Gmail accepted the message. At most 10 recipients per email.
+- **WhatsApp tab:**
+  - **Share PDF…** (phones, and browsers that support sharing files): opens the share sheet with the PDF and message; choose WhatsApp and the chat.
+  - **Open chat:** opens WhatsApp (app or web) with the customer's number and the message, and downloads the PDF. Attach the PDF in the chat, send it, then click **Mark as sent** so it's recorded.
+
+Every send is recorded on the invoice and as a commit, e.g. `Email invoice 339 to accounts@sew.example` (with sender, CC and subject in the commit details) or `Share invoice 339 on WhatsApp with +919876543210`. History shows *emailed 30/11/2026* or *sent on WhatsApp …* on the invoice (point at it for the full list), and the Send dialog lists earlier sends. Recording a send doesn't change the invoice or its version.
+
+**Limits:** each person can send up to `EMAIL_DAILY_LIMIT` emails per day (default 100). Gmail itself allows about 500 per day for a normal account. The PDF must be under 8 MB.
 
 ## Data files
 
@@ -215,17 +331,20 @@ All data lives in the private `ledger-data` repository:
 
 ```
 data/settings.json            locale (en-IN), date format (DD/MM/YYYY), financial-year start month (4 = April)
-data/templates.json           business templates (details, numbering, custom fields, design)
-data/customers.json           saved customers
+data/templates.json           business templates (details, numbering, custom fields, design, sending defaults)
+data/customers.json           saved customers (incl. invoice email, CC and WhatsApp number)
+data/connections.json         email and WhatsApp connections (no passwords: those are in Cloudflare KV)
 data/invoices/2025-26.json    invoices dated in that financial year, plus the frozen
 data/invoices/2026-27.json    template snapshots those invoices use
 ```
 
 - Every record has a stable `id`, a `version` (increases on each change), and `createdAt/By`, `updatedAt/By`.
+- The Worker also keeps a few fields that the app can't set: `ownerId` (who owns it; missing = the first admin), `sharedWith` (usernames it's shared with), `book` (on invoices: whose bill book the number belongs to) and `sends` (on invoices: the last 50 emails/WhatsApp shares).
 - Deleted invoices stay in the file with `deletedAt` set (they appear in *Recently deleted*). *Delete forever* removes them from the file; they remain in Git history.
 - Each invoice file also holds a `snapshots` map: the frozen copies of template details + design that its invoices were issued with. Identical copies are stored once.
 - `fiscalYearStartMonth` decides how invoices are split into files; set it once and don't change it afterwards.
 - PDFs are never stored anywhere.
+- People, passwords, sessions, passkeys and invites are **not** in the repository; they're in the Worker's KV store.
 
 You *can* edit these files on GitHub (for example to fix a typo or restore an old version) as long as the result is valid JSON. If a file is broken, the app refuses to load and tells you which file — nothing is overwritten. Avoid editing the data files directly while someone is actively saving in the app (the app will just report a conflict if you do).
 
@@ -286,14 +405,14 @@ The pill at the top shows the state: **Loading… · Up to date · Saving… · 
 **Unsaved work.** While you edit an invoice or a template, a *draft* is kept on this device. After an accidental refresh or crash you'll see *"Unsaved invoice on this device — Resume / Discard"*. Drafts are clearly marked as not saved, never overwrite GitHub data, and are deleted when you save, discard, or log out.
 
 **Two people editing at once.**
-- *Different records* (e.g. Amar edits invoice 330, Priya edits 331): both saves succeed; the app merges automatically.
+- *Different records* (e.g. Amar edits invoice 330, Priya edits 331): both saves succeed; the Worker applies each change to the latest file.
 - *The same record:* the second save is stopped with **Conflict detected**, showing *your version* and *their version* side by side. Choose **Keep editing**, **Discard mine — load theirs**, or **Save mine over theirs**. Nothing is lost either way: the other version stays in Git history.
 - *Same invoice number:* if someone takes the number you're using a moment before you save, you'll see *"Invoice number 333 is already used … Use 334?"*.
 - The app also checks for changes when you return to the tab and every 2 minutes, and tells you if the invoice you have open was changed by someone else. **Refresh** checks immediately.
 
 **Offline / errors.** If the network, GitHub or your session fails during a save, nothing is reported as saved, your edits stay on screen, and the message says what happened. If an answer was lost after GitHub committed the change, the app detects that and reports it as saved (pressing Save again never creates a duplicate).
 
-**Invoice numbers** continue from the highest number already used with the template's prefix, keeping zero-padding (e.g. `INV-009 → INV-010`, `338 → 339`). The prefix defines the numbering series: templates with the same prefix share it, so two PREMNATH designs without a prefix continue the same bill book. A number can be used only once per financial year, whichever template used it (including invoices in *Recently deleted*); give different businesses different prefixes. *Delete forever* frees the number.
+**Invoice numbers** continue from the highest number already used with the template's prefix in the same **bill book**, keeping zero-padding (e.g. `INV-009 → INV-010`, `338 → 339`). Each template owner has one bill book per financial year, shared by all their templates and by everyone invoicing from them ([details](#people-roles-and-sharing)). Within a book, the prefix defines the series: templates with the same prefix share it, so two PREMNATH designs without a prefix continue the same numbers. The Worker suggests the next number when you start an invoice and checks again when you save. A number can be used only once per book and financial year, whichever template used it (including invoices in *Recently deleted*); give different businesses different prefixes. *Delete forever* frees the number.
 
 ## Finding invoices and GST totals
 
@@ -329,6 +448,8 @@ The `ledger-data` repository **is** the backup: every save is a commit, and noth
 
 If the app ever says *"A data file can't be read"*, nothing has been changed — restore the last good version of that file as above and click *Try again*.
 
+**What Git doesn't hold:** people, passwords, passkeys, invites and Gmail app passwords live in the Worker's KV store, not in the repository. If they were ever lost (e.g. the KV namespace was deleted), no business data is affected: emergency admins still sign in with their `USERS` password, then invite the others again and paste the Gmail app passwords into the connections again. Records stay owned by the same usernames, so re-invite people with the same usernames.
+
 ## Local development and tests
 
 No accounts are needed for local development:
@@ -337,7 +458,7 @@ No accounts are needed for local development:
 node tools/dev.mjs            # app on http://localhost:8080, API on http://localhost:8787
 ```
 
-This runs the real Worker code in Node against a built-in mock of the GitHub API. The mock "repository" is stored as plain files in `.dev-data/repo/` (git-ignored) with a commit log. Dev users: `amar / amar-dev-password` and `priya / priya-dev-password`. Use `--port`/`--api-port` if those ports are taken, and `--seed migration` to start from migrated data. For manual failure testing it exposes `POST /__dev/fail?status=500&path=/contents/`, `POST /__dev/corrupt?path=data/customers.json`, `POST /__dev/expire-sessions` and `GET /__dev/commits` on the API port (these exist only in the dev server).
+This runs the real Worker code in Node against a built-in mock of the GitHub API. The mock "repository" is stored as plain files in `.dev-data/repo/` (git-ignored) with a commit log. Dev users: `amar / amar-dev-password` (emergency admin), and `priya / priya-dev-password` and `ravi / ravi-dev-password` (users). The 2-step requirement for admins is off locally; add `--require-mfa` to try it (passkeys work on `localhost`). Emails aren't sent anywhere: each one is saved as an `.eml` file in `.dev-data/outbox/` (open it with any mail program). People, passkeys and app passwords are kept in memory and reset when the dev server restarts. Use `--port`/`--api-port` if those ports are taken, and `--seed migration` to start from migrated data. For manual failure testing it exposes `POST /__dev/fail?status=500&path=/contents/`, `POST /__dev/corrupt?path=data/customers.json`, `POST /__dev/expire-sessions` and `GET /__dev/commits` on the API port (these exist only in the dev server).
 
 **Automated tests** (Node's built-in test runner, no dependencies):
 
@@ -345,37 +466,42 @@ This runs the real Worker code in Node against a built-in mock of the GitHub API
 npm test          # or: node --test "tests/*.test.mjs"
 ```
 
-They cover the Worker (sign-in, sessions, CORS, path allow-list, stale-write rejection, GitHub error mapping, public/misplaced data repository), the data model (filters, numbering, snapshots, conflicts, commit messages), History search and the GST/CSV reports, the template engine as it runs in the browser (PREMNATH, escaping, sandbox), two-user concurrency end-to-end through the real Worker code, the password tool and the migration tool.
+They cover the Worker (sign-in, sessions, CORS, path allow-list, stale-write rejection, GitHub error mapping, public/misplaced data repository), roles and sharing (who sees and may change what, bill books and numbering, invites, disabling and removing people), 2-step sign-in (Authenticator codes against the RFC 6238 test vectors, recovery codes, passkey registration and sign-in with real signatures, tampered responses), sending (the email message format, SMTP over TLS against a fake mail server, wrong app passwords, refused recipients, daily limits, app passwords never leaving the Worker), the data model (filters, numbering, snapshots, conflicts, commit messages), History search and the GST/CSV reports, the template engine as it runs in the browser (PREMNATH, escaping, sandbox), two-person concurrency end-to-end through the real Worker code, the password tool and the migration tool.
 
-**Against a real GitHub repository**, use Wrangler's local mode with a throwaway private repo: put `GITHUB_TOKEN=…` and `USERS=…` in `worker/.dev.vars` (git-ignored), set `ALLOWED_ORIGINS` to include your local site, run `npx wrangler dev` in `worker/`, and serve the app with `LEDGER_API_URL` pointing at it.
+**Against a real GitHub repository**, use Wrangler's local mode with a throwaway private repo: put `GITHUB_TOKEN=…`, `USERS=…` and `DATA_KEY=…` in `worker/.dev.vars` (git-ignored), set `ALLOWED_ORIGINS` to include your local site, run `npx wrangler dev` in `worker/`, and serve the app with `LEDGER_API_URL` pointing at it.
 
 ## Deploying updates
 
 - **App changes:** push to `main` in the `ledger` repository; the workflow tests and redeploys automatically.
 - **Worker changes:** `cd worker && npx wrangler deploy`.
+- **Both:** when an update changes how the app and Worker talk to each other, deploy the Worker first, then push the app. An app newer than its Worker says *"The Ledger server (Cloudflare Worker) is older than this app"* and doesn't save anything until the Worker is deployed.
 - **Secrets:** `npx wrangler secret put <NAME>` takes effect immediately.
-- **Library updates:** `vendor/` holds pinned copies of Nunjucks 3.2.4, html2canvas 1.4.1 and jsPDF 4.2.1 (licenses alongside). To update one, download the package tarball from the npm registry, check its `sha512` integrity, and replace the file.
+- **Library updates:** `vendor/` holds pinned copies of Nunjucks 3.2.4, html2canvas 1.4.1, jsPDF 4.2.1 and qrcode-generator 2.0.4 (licenses alongside). To update one, download the package tarball from the npm registry, check its `sha512` integrity, and replace the file.
 - **Workflow actions:** Dependabot (`.github/dependabot.yml`) checks monthly and opens one pull request when the GitHub Actions used by the deploy workflow have new versions. Merge it on GitHub; the deploy workflow then runs the tests and publishes, and if anything fails the live site stays as it was.
 
 ## Security notes
 
 - The GitHub token exists only as a Cloudflare secret, is limited to the data repository's contents, and is never sent to the browser. Responses from the Worker never include it or GitHub's temporary download URLs.
 - **Keep `ledger-data` private.** It contains customer names, addresses, GSTINs (which include PANs), amounts and bank details. A public repository would expose all of it, including history, permanently. As a safety net the Worker checks the repository's visibility and refuses to read or write data while it is public.
-- Sign-in uses PBKDF2 password hashes stored only as a Cloudflare secret, rate limiting per IP and per username, and the same error for unknown users and wrong passwords. Use long passwords (12+ characters).
-- Sessions are random 256-bit tokens; only their SHA-256 is stored server-side. Logging out revokes the session on the server; changing a password or removing a user revokes all of that user's sessions.
-- The API only answers the site in `ALLOWED_ORIGINS`, only reads/writes the four kinds of data files, rejects invalid JSON, and sets the commit author itself.
-- The app's Content-Security-Policy allows scripts only from the site itself (no inline scripts, no `eval`); libraries are vendored, not loaded from CDNs. Templates render in a script-less sandbox; the app refuses to run inside another site's frame.
+- **Who sees what is enforced by the Worker, not the app.** Each person receives only the records they may see, and every change is checked against their role and the record's owner before it's committed. Ownership, sharing, bill books and the send log are set only by the Worker; values sent by a browser for them are ignored.
+- Sign-in uses PBKDF2 password hashes (emergency admins in a Cloudflare secret, invited people in KV), rate limiting per IP and per username, and the same error for unknown users and wrong passwords. Use long passwords (12+ characters).
+- **2-step sign-in:** passkeys are checked against this site's address, a one-time challenge and the device's signature, so a phishing site can't use them. Authenticator secrets are encrypted with `DATA_KEY`; codes can't be reused; recovery codes are stored only as hashes. Admins can't use Ledger without a second step (unless `REQUIRE_ADMIN_MFA` is `"false"`), can't remove their last one, and a password reset link doesn't skip it.
+- Sessions, invite links and sign-in challenges are random 256-bit tokens; only their SHA-256 is stored server-side. Invite links work once and expire after 7 days. Logging out revokes the session on the server; changing a password, disabling or removing someone, or resetting their 2-step sign-in revokes all of their sessions.
+- **Sending:** Gmail app passwords are encrypted with `DATA_KEY` in KV, are never written to Git and never sent to any browser, not even an admin's. Mail goes to Gmail over TLS (port 465). Email headers are built so that subjects and names can't add recipients, there are at most 10 recipients per email and a daily limit per person, and the attachment must be a real PDF. Use a Gmail account just for invoices, because an app password also gives access to that mailbox.
+- The API only answers the site in `ALLOWED_ORIGINS`, only reads/writes Ledger's data files, rejects invalid JSON, and sets the commit author itself.
+- The app's Content-Security-Policy allows scripts only from the site itself (no inline scripts, no `eval`); libraries are vendored, not loaded from CDNs. Templates render in an isolated Web Worker and display in a script-less sandbox; email and WhatsApp texts are rendered the same way and only ever shown and sent as plain text. The app refuses to run inside another site's frame.
 - Why tokens instead of cookies: `github.io` and `workers.dev` are different sites and Safari blocks cross-site cookies. If you later serve both from your own domain, cookie sessions become possible.
 - Don't paste untrusted templates from the internet; a design can still display (and its author could have embedded) anything.
 
 ## Free-tier limits
 
-| Service | Free allowance | Typical use for two people |
+| Service | Free allowance | Typical use for a few people |
 |---|---|---|
 | GitHub Pages | 1 GB site, ~100 GB/month | < 1 MB site |
 | GitHub API | 5,000 requests/hour per token | a few hundred per day |
 | Cloudflare Workers | 100,000 requests/day, 10 ms CPU each | a few hundred per day |
-| Workers KV | 100,000 reads + 1,000 writes per day | one read per request, one write per sign-in |
+| Workers KV | 100,000 reads + 1,000 writes per day | a few reads per request; a few writes per sign-in, one per email |
+| Gmail | about 500 emails/day per account | well under that |
 
 Cost: **₹0**.
 
@@ -396,6 +522,18 @@ Cost: **₹0**.
 | "The server's GitHub token is invalid or expired" | [Rotate the token](#secrets-and-settings-reference). |
 | "…token doesn't have access…" / "repository or branch not found" | Check `GITHUB_OWNER`/`GITHUB_REPO`/`GITHUB_BRANCH` and that the token includes `ledger-data` with Contents read & write. |
 | "A data file can't be read" | [Restore the last good version](#backup-and-recovery-using-git) of the named file. |
+| "The Ledger server (Cloudflare Worker) is older than this app" | Deploy the Worker: `npx wrangler deploy` in `worker/`. |
+| "Server is not configured: DATA_KEY is missing" / "…must be 32 random bytes" | Create it as in [step 3](#3-deploy-the-worker-cloudflare). |
+| "A stored secret can't be read (was DATA_KEY changed?)" | `DATA_KEY` was replaced. Put the old one back if you still have it; otherwise set up Authenticator apps again (another admin's *Reset 2-step*, or the [lost-phone steps](#sign-in-security-passkeys-authenticator-recovery-codes)) and paste the Gmail app passwords into the connections again. |
+| "Admins need a passkey or an Authenticator app" | Expected for admins: set one up on the screen shown (or in *Settings → Sign-in security*). |
+| Lost phone / no second step available | See [Lost phone](#sign-in-security-passkeys-authenticator-recovery-codes). |
+| "This passkey belongs to a different site" / passkey not offered | Passkeys only work on the address they were made on. Sign in with your password and add a passkey again on this site. |
+| "This link has expired or was already used" | An admin creates a *New invite link* / *Password reset link* in *Settings → People*. |
+| "The mail server didn't accept the sign-in for …" | Google refused the app password: check 2-Step Verification is still on for that Gmail account, create a new app password, and paste it into the connection (*Edit*). |
+| "No app password is saved for …" | *Settings → Connections → Edit* and paste the app password (an admin, if the connection was shared with you). |
+| "Couldn't talk to the mail server" / "didn't answer in time" | Gmail or the network had a problem; nothing was sent. Try again in a minute. |
+| "You've sent 100 emails today" | The daily limit per person; try tomorrow, or raise `EMAIL_DAILY_LIMIT` in `wrangler.toml` and redeploy. |
+| No *Share PDF…* button on WhatsApp | This browser can't share files (most desktop browsers). Use **Open chat**, attach the downloaded PDF, then *Mark as sent*. |
 | Download PDF fails | Use **Print → Save as PDF** (also gives selectable text). |
 | Item rows don't line up when a description wraps | The design loops inside each column; change it to one table row per item (see [How invoice templates work](#how-invoice-templates-work)). The migration tool does this automatically for the old PREMNATH designs. |
 
@@ -407,17 +545,26 @@ styles.css            app styles (the original Ledger look)
 invoice.css           invoice document styles, used inside the preview/print/PDF frame
 config.js             Worker URL (filled in by the deploy workflow)
 js/app.js             user interface
-js/store.js           data-access layer: all GitHub I/O, caching and conflict handling
-js/model.js           data model: schemas, snapshots, numbering, operations, commit messages
+js/store.js           data-access layer: all API calls, caching and conflict handling
+js/model.js           data model shared with the Worker: schemas, permissions, snapshots, numbering,
+                      operations, commit messages, sending defaults
 js/render.js          rendering, sandboxed preview, print, PDF
 js/render-worker.js   Nunjucks, isolated in a Web Worker
 js/filters.js         template filters (money, date, nl2br, rupees, paise)
 js/layouts.js         built-in designs: Default, PREMNATH, Classic
-vendor/               nunjucks, html2canvas, jsPDF (pinned) + licenses
-worker/worker.js      Cloudflare Worker (sign-in + GitHub proxy)
+vendor/               nunjucks, html2canvas, jsPDF, qrcode-generator (pinned) + licenses
+worker/worker.js      Cloudflare Worker entry: routes, CORS, who may call what
+worker/auth.js        people, passwords, sessions, invites
+worker/mfa.js         passkeys (WebAuthn), Authenticator codes (TOTP), recovery codes
+worker/data.js        per-person filtered reads; checks and applies every change; numbering
+worker/github.js      the only code that talks to GitHub; private-repository check
+worker/send.js        connections' app passwords, sending email, send log
+worker/mail.js        email message builder and SMTP client (Gmail over TLS)
+worker/common.js      shared helpers, encryption with DATA_KEY
 worker/wrangler.toml.example, worker/hash-password.mjs
-tools/dev.mjs         local development server (real Worker code + mock GitHub)
+tools/dev.mjs         local development server (real Worker code + mock GitHub + fake mail server)
 tools/mock-github.mjs mock GitHub API used by tests and dev server
+tools/fake-smtp.mjs   fake mail server used by tests and dev server
 tools/migrate-from-v2.mjs   one-time import from the old app
 tools/build-config.mjs      writes the Worker URL at deploy time
 tests/                automated tests (node --test)

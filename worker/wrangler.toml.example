@@ -4,7 +4,9 @@
 #    Nothing in this file is secret.
 # 2. Secrets are stored in Cloudflare, never in files:
 #      npx wrangler secret put GITHUB_TOKEN   # fine-grained PAT, data repo only, Contents: read & write
-#      node hash-password.mjs                 # creates the users and saves the USERS secret
+#      node hash-password.mjs                 # your admin account; saves the USERS secret
+#      node -e "process.stdout.write(require('crypto').randomBytes(32).toString('base64'))" | npx wrangler secret put DATA_KEY
+#                                             # encrypts Authenticator secrets and Gmail app passwords
 # 3. Deploy: npx wrangler deploy
 
 name = "ledger-api"
@@ -18,12 +20,21 @@ GITHUB_REPO = "ledger-data"
 GITHUB_BRANCH = "main"
 # Exact origin of the GitHub Pages site (scheme + host, no path).
 # Several origins may be listed, comma-separated (e.g. add http://localhost:8080 for local testing).
+# Passkeys are tied to this site's host name: moving to another domain means adding them again.
 ALLOWED_ORIGINS = "https://your-github-username.github.io"
 # Session lifetime: normal sign-in / "Keep me signed in on this device".
 SESSION_TTL_HOURS = "12"
 REMEMBER_TTL_DAYS = "30"
+# Optional settings (defaults shown):
+# Admins must use a passkey or an Authenticator app as a second step.
+# REQUIRE_ADMIN_MFA = "true"
+# Emails each person may send per day (UTC), to protect the Gmail account.
+# EMAIL_DAILY_LIMIT = "100"
+# Who owns records saved before Ledger had users (default: the first admin in USERS).
+# LEGACY_OWNER = "amar"
 
-# Sessions store. Create it with:  npx wrangler kv namespace create SESSIONS
+# Sessions, invited users, invites and sign-in challenges. Create it with:
+#   npx wrangler kv namespace create SESSIONS
 [[kv_namespaces]]
 binding = "SESSIONS"
 id = "paste-the-id-printed-by-wrangler"

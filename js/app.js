@@ -805,7 +805,6 @@ function describeError(e) {
     case "UNCERTAIN":
     case "FY_CHANGE":
     case "VALIDATION":
-    case "TEMPLATE_MISSING":
     case "BUSY":
     case "SMTP_AUTH":
     case "SMTP_RECIPIENT":
