@@ -14,8 +14,9 @@ node_modules/
 
 # Migration inputs/outputs may contain customer data
 migration/
-old-data*.json
-supabase-export*.json
+old?data*.json
+supabase*.json
+*.sql
 
 # Generated invoices are never stored
 *.pdf

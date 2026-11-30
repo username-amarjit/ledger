@@ -4,7 +4,7 @@
 #    Nothing in this file is secret.
 # 2. Secrets are stored in Cloudflare, never in files:
 #      npx wrangler secret put GITHUB_TOKEN   # fine-grained PAT, data repo only, Contents: read & write
-#      npx wrangler secret put USERS          # JSON from worker/hash-password.mjs
+#      node hash-password.mjs                 # creates the users and saves the USERS secret
 # 3. Deploy: npx wrangler deploy
 
 name = "ledger-api"

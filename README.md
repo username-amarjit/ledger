@@ -98,8 +98,7 @@ Then store the secrets and deploy. Each `secret put` asks *"Enter a secret value
 
 ```bash
 npx wrangler secret put GITHUB_TOKEN        # paste the token from step 2
-node hash-password.mjs amar "Amar" amar@example.com     # repeat for each user, see step 4
-npx wrangler secret put USERS               # paste the combined USERS JSON
+node hash-password.mjs                      # creates the users and saves USERS, see step 4
 npx wrangler deploy                          # prints https://ledger-api.<something>.workers.dev
 ```
 
@@ -109,36 +108,29 @@ Open `https://ledger-api.<something>.workers.dev/api/health` — it should show 
 
 ### 4. Create the two users
 
-For each person run (from the `worker` folder):
+From the `worker` folder run:
 
 ```bash
-node hash-password.mjs <username> "<Display Name>" [email]
+node hash-password.mjs
 ```
 
-It asks for the password twice (hidden; at least 12 characters — four random words work well) and prints a line such as:
+It asks for each person in turn: a username (used to sign in), a display name, an optional email (used as the Git commit author; use your GitHub account's email if you want commits linked to your profile) and a password, typed twice and shown as `*` (at least 12 characters; four random words work well). Answer **y** to *"Add another person?"* for the second user.
+
+It then prints the `USERS` value, **one line** of JSON listing everyone, for example:
 
 ```
-"amar":{"name":"Amar","email":"amar@example.com","hash":"pbkdf2-sha256$30000$…$…"}
+{"amar":{"name":"Amar","email":"amar@example.com","hash":"pbkdf2-sha256$30000$…"},"priya":{"name":"Priya","email":"","hash":"pbkdf2-sha256$30000$…"}}
 ```
 
-Combine the lines for both users into one JSON object and store it as the `USERS` secret:
+and offers to save it on Cloudflare. Press **Enter** (yes) and it runs `npx wrangler secret put USERS` for you; wait for *"Success! Uploaded secret USERS"*. To save it yourself instead, run `npx wrangler secret put USERS` and paste that whole line: Wrangler keeps only the first line of whatever you paste, so it must be one line.
 
-```json
-{"amar":{"name":"Amar","email":"amar@example.com","hash":"pbkdf2-sha256$30000$…"},
- "priya":{"name":"Priya","email":"priya@example.com","hash":"pbkdf2-sha256$30000$…"}}
-```
-
-```bash
-npx wrangler secret put USERS
-```
-
-The `email` is used as the Git commit author; use the email of your GitHub account if you want commits linked to your profile (optional).
+The passwords never leave your computer; only the hashes are stored.
 
 ### 5. Publish the app on GitHub Pages
 
 In the **`ledger`** repository on GitHub:
 
-1. **Settings → Pages → Build and deployment → Source: GitHub Actions.**
+1. **Settings → Pages → Build and deployment → Source: GitHub Actions.** Until this is set, the workflow fails with *"Get Pages site failed … Not Found"*.
 2. **Settings → Secrets and variables → Actions → Variables → New repository variable**: name `LEDGER_API_URL`, value `https://ledger-api.<something>.workers.dev` (from step 3, no trailing slash).
 3. **Actions → Deploy to GitHub Pages → Run workflow** (or push any commit to `main`).
 
@@ -153,6 +145,7 @@ Open the site, sign in, and you'll see **"Set up your data repository"**:
 
 ### 7. Check everything works
 
+- [ ] `ledger-data` is private: open `https://github.com/YOUR-GITHUB-USERNAME/ledger-data` in a private/incognito window and you get *404*. (The Worker also refuses to read or write while it's public.)
 - [ ] Both users can sign in; a wrong password is refused.
 - [ ] Add a customer → a commit `Add customer …` appears in `ledger-data` on GitHub.
 - [ ] Create and save an invoice → commit `Create invoice …`; the file `data/invoices/<year>.json` appears.
@@ -181,7 +174,9 @@ The old single-file app stored everything as one JSON blob — in Supabase (tabl
    cp -r migration/data ledger-data/        # Windows: xcopy /E /I migration\data ledger-data\data
    cd ledger-data && git add data && git commit -m "Import data from Ledger v2" && git push
    ```
-   or on GitHub: *Add file → Upload files* and drag the `data` folder in.
+   or on GitHub: *Add file → Upload files* and drag the `data` folder itself in (not the files inside it).
+
+   Either way, the repository must end up with `data/settings.json`, `data/templates.json`, `data/customers.json` and `data/invoices/2026-27.json` (one file per financial year). Files anywhere else are ignored, and the app tells you so instead of loading.
 4. **Delete** `old-data.json` and the `migration` folder from your computer (they contain customer data; both names are git-ignored).
 5. Sign in to the new app and check templates, customers, history and a few PDFs.
 6. When you're satisfied, pause or delete the old Supabase project.
@@ -207,14 +202,11 @@ Nothing secret is stored in either repository, in the app's JavaScript, or in th
 
 ## Users: add, remove, change password
 
-All three are edits to the `USERS` secret — no redeploy:
+The `USERS` secret is always the complete list of people who can sign in. To add or remove someone, or change a password, run `node hash-password.mjs` again in the `worker` folder and enter **everyone** who should have access (each person types their own password; re-entering the same one is fine), then let it save. No redeploy is needed.
 
-- **Add a user / change a password:** run `node worker/hash-password.mjs <username> "<Name>" [email]`, put the printed entry into your USERS JSON (replace the old entry when changing a password), then `npx wrangler secret put USERS`.
-- **Remove a user:** delete their entry and run `npx wrangler secret put USERS`.
+Saving a new list **immediately ends existing sessions** for everyone in it and for anyone left out, on every device; everyone signs in again. To sign everyone out (e.g. a lost phone), just run it again.
 
-Changing a password or removing a user **immediately ends that user's existing sessions** on every device. To sign everyone out (e.g. a lost phone), change that user's password.
-
-Keep your own copy of the USERS JSON somewhere private (Cloudflare won't show secrets again). The hashes aren't passwords, but treat them as sensitive.
+If you kept the printed line, you can also edit it by hand (it must stay valid one-line JSON) and save it with `npx wrangler secret put USERS`. Cloudflare never shows secrets again. The hashes aren't passwords, but keep the line private.
 
 ## Data files
 
@@ -351,7 +343,7 @@ They cover the Worker (sign-in, sessions, CORS, path allow-list, stale-write rej
 ## Security notes
 
 - The GitHub token exists only as a Cloudflare secret, is limited to the data repository's contents, and is never sent to the browser. Responses from the Worker never include it or GitHub's temporary download URLs.
-- **Keep `ledger-data` private.** It contains customer names, addresses, GSTINs (which include PANs), amounts and bank details. A public repository would expose all of it, including history, permanently.
+- **Keep `ledger-data` private.** It contains customer names, addresses, GSTINs (which include PANs), amounts and bank details. A public repository would expose all of it, including history, permanently. As a safety net the Worker checks the repository's visibility and refuses to read or write data while it is public.
 - Sign-in uses PBKDF2 password hashes stored only as a Cloudflare secret, rate limiting per IP and per username, and the same error for unknown users and wrong passwords. Use long passwords (12+ characters).
 - Sessions are random 256-bit tokens; only their SHA-256 is stored server-side. Logging out revokes the session on the server; changing a password or removing a user revokes all of that user's sessions.
 - The API only answers the site in `ALLOWED_ORIGINS`, only reads/writes the four kinds of data files, rejects invalid JSON, and sets the commit author itself.
@@ -375,6 +367,11 @@ Cost: **₹0**.
 | Symptom | Fix |
 |---|---|
 | Wrangler: "Required Worker name missing" | Run the command inside the `worker` folder, where `wrangler.toml` is. |
+| `git push` rejected: "refusing to allow a Personal Access Token to create or update workflow … without `workflow` scope" | The token Git uses can't change `.github/workflows/`. Use a token with the **workflow** scope (classic) or **Workflows: Read and write** (fine-grained), or sign in to Git through the browser. Don't add this permission to the Worker's token. |
+| Actions: "Get Pages site failed … Not Found" | Pages isn't switched on: app repository → **Settings → Pages → Source: GitHub Actions**, then re-run the workflow. |
+| Sign-in: "USERS secret is missing or invalid JSON" | The `USERS` value isn't one complete line of JSON (often only part of it was pasted). Run `node hash-password.mjs` in `worker/` and let it save. |
+| "The data repository … is public" | Make `ledger-data` private (its **Settings → General → Danger Zone → Change visibility**), then *Try again*. |
+| "Ledger's files must be inside a folder named data" | Move the files in `ledger-data` into `data/` (see [migration step 3](#moving-from-the-old-ledger-migration)). |
 | "Ledger isn't configured yet" | Set the `LEDGER_API_URL` variable in the app repository and re-run the Pages workflow. |
 | Sign-in shows "Can't reach the Ledger server" | Check the Worker URL (`…/api/health`), and that `ALLOWED_ORIGINS` is exactly `https://YOUR-GITHUB-USERNAME.github.io`. Redeploy the Worker after editing `wrangler.toml`. |
 | "Too many sign-in attempts" | Wait a minute. |

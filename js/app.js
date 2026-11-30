@@ -439,6 +439,7 @@ function describeError(e) {
     case "GITHUB_TOKEN_INVALID":
     case "GITHUB_FORBIDDEN":
     case "GITHUB_NOT_FOUND":
+    case "DATA_REPO_PUBLIC":
     case "CONFIG_ERROR":
       return `${e.message} Nothing was saved.`;
     case "UNCERTAIN":

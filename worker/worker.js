@@ -3,7 +3,8 @@
 // The ONLY server-side component. It exists because writing to a private
 // GitHub repository needs a credential, and no credential may reach the
 // browser. Responsibilities: login + sessions, CORS, holding the GitHub token,
-// allow-listed reads/writes of the data files, commit attribution.
+// allow-listed reads/writes of the data files, commit attribution, and
+// refusing to use the data repository while it is public.
 // It contains no business logic: the browser validates and merges records, and
 // GitHub's blob-SHA precondition makes those checks atomic with the write.
 //
@@ -15,6 +16,9 @@
 //   rate limiters (optional but recommended): LOGIN_LIMITER, API_LIMITER
 
 const DATA_PATH_RE = /^data\/(?:settings|templates|customers)\.json$|^data\/invoices\/\d{4}(?:-\d{2})?\.json$/;
+// Ledger files uploaded to the wrong place (e.g. the repository root).
+const STRAY_DATA_RE = /(?:^|\/)(?:settings|templates|customers)\.json$|(?:^|\/)invoices\/\d{4}(?:-\d{2})?\.json$/;
+const REPO_CHECK_MS = 5 * 60 * 1000;
 const SHA_RE = /^[0-9a-f]{40}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -313,6 +317,28 @@ async function githubError(res, context) {
   return new HttpError(502, "GITHUB_REJECTED", `GitHub rejected the request${message ? `: ${message}` : "."}`);
 }
 
+// PRIVACY: customer and invoice data must never be served from or written to
+// a public repository. Checked before every data request; a successful check
+// is cached per Worker instance for a few minutes to save GitHub API calls.
+const privateRepoChecked = new Map(); // repo API URL -> time of last successful check
+
+async function assertPrivateRepo(env) {
+  const base = repoBase(env);
+  if (Date.now() - (privateRepoChecked.get(base) || 0) < REPO_CHECK_MS) return;
+  const res = await github(env, base);
+  if (!res.ok) throw await githubError(res, "repo");
+  const info = await res.json();
+  if (info.private !== true) {
+    privateRepoChecked.delete(base);
+    throw new HttpError(
+      503,
+      "DATA_REPO_PUBLIC",
+      `The data repository ${env.GITHUB_OWNER}/${env.GITHUB_REPO} is public, so anyone can read your customers and invoices. Ledger won't use it until it's private: on GitHub open the repository → Settings → General → Danger Zone → Change visibility → Make private. Then try again.`,
+    );
+  }
+  privateRepoChecked.set(base, Date.now());
+}
+
 async function listFiles(env) {
   const res = await github(env, `${repoBase(env)}/git/trees/${encodeURIComponent(branchOf(env))}?recursive=1`);
   if (!res.ok) {
@@ -321,9 +347,20 @@ async function listFiles(env) {
     return { files: [] };
   }
   const tree = await res.json();
-  const files = (tree.tree || [])
-    .filter((e) => e.type === "blob" && DATA_PATH_RE.test(e.path))
-    .map((e) => ({ path: e.path, sha: e.sha, size: e.size }));
+  const blobs = (tree.tree || []).filter((e) => e.type === "blob");
+  const files = blobs.filter((e) => DATA_PATH_RE.test(e.path)).map((e) => ({ path: e.path, sha: e.sha, size: e.size }));
+  if (!files.length) {
+    // Without this, data uploaded to the wrong folder would look like an empty
+    // repository and the app would offer to set up a fresh one.
+    const stray = blobs.filter((e) => STRAY_DATA_RE.test(e.path)).map((e) => e.path);
+    if (stray.length) {
+      throw new HttpError(
+        409,
+        "DATA_MISPLACED",
+        `Ledger's files must be inside a folder named "data" in ${env.GITHUB_OWNER}/${env.GITHUB_REPO}, but these are somewhere else: ${stray.slice(0, 6).join(", ")}${stray.length > 6 ? ", …" : ""}. Move them into data/ (for example data/settings.json and data/invoices/2026-27.json), then try again.`,
+      );
+    }
+  }
   return { files };
 }
 
@@ -394,6 +431,10 @@ async function route(request, env) {
   if (method === "GET" && path === "/api/session") {
     return json(request, env, 200, { user: { id: user.id, name: user.name }, expiresAt: new Date(session.exp).toISOString() });
   }
+
+  // Every endpoint below reads or writes business data.
+  await assertPrivateRepo(env);
+
   if (method === "GET" && path === "/api/files") return json(request, env, 200, await listFiles(env));
 
   const blob = /^\/api\/blob\/([0-9a-f]{40})$/.exec(path);

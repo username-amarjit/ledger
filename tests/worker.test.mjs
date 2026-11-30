@@ -19,8 +19,8 @@ async function makeHash(password, iterations = 1000) {
   return `pbkdf2-sha256$${iterations}$${Buffer.from(salt).toString("base64")}$${Buffer.from(bits).toString("base64")}`;
 }
 
-async function setup() {
-  const gh = createMockGitHub();
+async function setup(mockOptions = {}) {
+  const gh = createMockGitHub(mockOptions);
   const restore = installMockFetch(gh);
   const users = {
     amar: { name: "Amar", email: "amar@example.com", hash: await makeHash("correct horse battery") },
@@ -266,6 +266,63 @@ test("GitHub failures map to clear error codes", async (t) => {
   assert.equal(r.status, 503);
   assert.equal(r.json.error, "GITHUB_UNAVAILABLE");
   assert.equal(s.gh.commits.length, 0);
+});
+
+test("a public data repository is refused for every data request", async (t) => {
+  // A distinct owner keeps this test independent of the Worker's per-repo cache.
+  const s = await setup({ owner: "public-co", isPrivate: false });
+  t.after(s.restore);
+  s.gh.seed("data/settings.json", JSON.stringify({ schemaVersion: 1 }));
+  const token = await s.login();
+  assert.equal((await s.call("GET", "/api/session", { token })).status, 200);
+
+  const sha = s.gh.files.get("data/settings.json");
+  for (const r of [
+    await s.call("GET", "/api/files", { token }),
+    await s.call("GET", `/api/blob/${sha}`, { token }),
+    await s.put(token, "data/customers.json", { schemaVersion: 1, customers: [] }, { message: "Add customer A" }),
+  ]) {
+    assert.equal(r.status, 503, r.text);
+    assert.equal(r.json.error, "DATA_REPO_PUBLIC");
+    assert.match(r.json.message, /public-co\/ledger-data is public/);
+    assert.ok(!r.text.includes("schemaVersion"), "no data in the error");
+  }
+  assert.equal(s.gh.commits.length, 1, "nothing was written");
+
+  // Works as soon as the repository is private; the refusal isn't cached.
+  s.gh.setPrivate(true);
+  const ok = await s.call("GET", "/api/files", { token });
+  assert.equal(ok.status, 200, ok.text);
+  assert.deepEqual(ok.json.files.map((f) => f.path), ["data/settings.json"]);
+});
+
+test("the private-repository check is cached between requests", async (t) => {
+  const s = await setup({ owner: "cache-co" });
+  t.after(s.restore);
+  const token = await s.login();
+  for (let i = 0; i < 3; i++) assert.equal((await s.call("GET", "/api/files", { token })).status, 200);
+  assert.equal(s.gh.requests.filter((r) => r.path === "/repos/cache-co/ledger-data").length, 1);
+});
+
+test("data files outside data/ are reported instead of looking like an empty repository", async (t) => {
+  const s = await setup();
+  t.after(s.restore);
+  s.gh.seed("README.md", "# ledger-data\n");
+  const token = await s.login();
+  assert.deepEqual((await s.call("GET", "/api/files", { token })).json.files, [], "README only → empty");
+
+  s.gh.seed("settings.json", JSON.stringify({ schemaVersion: 1 }));
+  s.gh.seed("invoices/2026-27.json", JSON.stringify({ schemaVersion: 1, invoices: [] }));
+  const r = await s.call("GET", "/api/files", { token });
+  assert.equal(r.status, 409, r.text);
+  assert.equal(r.json.error, "DATA_MISPLACED");
+  assert.match(r.json.message, /settings\.json, invoices\/2026-27\.json/);
+
+  // Once the files are in data/, leftovers elsewhere are ignored as before.
+  s.gh.seed("data/settings.json", JSON.stringify({ schemaVersion: 1 }));
+  const ok = await s.call("GET", "/api/files", { token });
+  assert.equal(ok.status, 200, ok.text);
+  assert.deepEqual(ok.json.files.map((f) => f.path), ["data/settings.json"]);
 });
 
 test("password hashes: parameters validated, Workers iteration cap respected", async () => {

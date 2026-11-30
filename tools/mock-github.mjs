@@ -4,6 +4,7 @@
 //   - blob SHAs are real git blob SHA-1s
 //   - PUT /contents with a stale `sha` → 409; missing `sha` for an existing file → 422
 //   - empty repository → trees endpoint returns 409
+//   - GET /repos/{owner}/{repo} reports the repository's visibility
 //   - optional failure injection (5xx, rate limits, bad token)
 // When `dir` is given, the repository is persisted as plain files plus a
 // commit log, so a developer can inspect what the app wrote.
@@ -21,7 +22,7 @@ function jsonResponse(status, body, headers = {}) {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
 }
 
-export function createMockGitHub({ token = "test-token", owner = "acme", repo = "ledger-data", branch = "main", dir = null } = {}) {
+export function createMockGitHub({ token = "test-token", owner = "acme", repo = "ledger-data", branch = "main", dir = null, isPrivate = true } = {}) {
   const blobs = new Map(); // sha -> Buffer (all versions ever written)
   const files = new Map(); // path -> sha (current tree)
   const commits = []; // newest last
@@ -71,6 +72,9 @@ export function createMockGitHub({ token = "test-token", owner = "acme", repo = 
 
     if (request.headers.get("Authorization") !== `Bearer ${token}`) return jsonResponse(401, { message: "Bad credentials" });
     const prefix = `/repos/${owner}/${repo}`;
+    if (request.method === "GET" && url.pathname === prefix) {
+      return jsonResponse(200, { full_name: `${owner}/${repo}`, private: isPrivate, visibility: isPrivate ? "private" : "public", default_branch: branch });
+    }
     if (!url.pathname.startsWith(`${prefix}/`)) return jsonResponse(404, { message: "Not Found" });
     const rest = url.pathname.slice(prefix.length);
 
@@ -126,6 +130,9 @@ export function createMockGitHub({ token = "test-token", owner = "acme", repo = 
     // Queue a failure for the next matching request(s).
     failNext(spec) {
       failures.push({ times: 1, ...spec });
+    },
+    setPrivate(value) {
+      isPrivate = Boolean(value);
     },
   };
 }
