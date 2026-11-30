@@ -296,16 +296,34 @@
   <div class="view" id="view-history">
     <div class="card">
       <div class="section-title">Past invoices</div>
-      <p class="section-hint">Open one to view, edit, duplicate or export it again.</p>
+      <p class="section-hint">Open one to view, edit, duplicate or export it again. The totals and CSV exports cover the invoices shown.</p>
       <div class="history-tools">
-        <input type="search" id="historySearch" placeholder="Search client or number" aria-label="Search invoices">
+        <input type="search" id="historySearch" placeholder="Search number, customer, GSTIN, item, notes" aria-label="Search invoices">
         <select id="historyTemplate" aria-label="Filter by template"></select>
         <select id="historySort" aria-label="Sort invoices">
           <option value="date">Newest date first</option>
           <option value="number">Number (high → low)</option>
+          <option value="amount">Amount (high → low)</option>
           <option value="updated">Recently saved</option>
         </select>
       </div>
+      <div class="history-tools history-filters">
+        <select id="historyPeriod" aria-label="Period">
+          <option value="all">All dates</option>
+          <option value="this-month">This month</option>
+          <option value="last-month">Last month</option>
+          <option value="this-fy">This financial year</option>
+          <option value="last-fy">Last financial year</option>
+          <option value="custom">Custom dates…</option>
+        </select>
+        <input type="date" id="historyFrom" aria-label="From date" class="hidden">
+        <input type="date" id="historyTo" aria-label="To date" class="hidden">
+        <input type="number" id="historyMin" min="0" step="any" inputmode="decimal" placeholder="Min amount" aria-label="Minimum amount">
+        <input type="number" id="historyMax" min="0" step="any" inputmode="decimal" placeholder="Max amount" aria-label="Maximum amount">
+        <button class="btn btn-ghost btn-compact" id="historyClear" type="button">Clear</button>
+      </div>
+      <div class="history-summary" id="historySummary"></div>
+      <div class="history-report hidden" id="historyReport"></div>
       <div id="historyList"></div>
     </div>
     <div class="card hidden" id="deletedCard">

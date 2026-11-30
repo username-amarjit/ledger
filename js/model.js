@@ -359,6 +359,175 @@ export function renderOptions(snap, settings = DEFAULT_SETTINGS) {
   };
 }
 
+// ---------------------------------------------------------------- history filters + reports
+
+// Inclusive {from, to} ISO dates for a period preset; null means all time.
+export function periodRange(preset, today = todayISO(), fyStartMonth = DEFAULT_SETTINGS.fiscalYearStartMonth) {
+  const d = parseISODate(today) || new Date();
+  const y = d.getFullYear();
+  const m = d.getMonth(); // 0-based
+  const range = (a, b) => ({ from: toISODate(a), to: toISODate(b) });
+  const sm = (Number(fyStartMonth) || 1) - 1;
+  const fyStart = m >= sm ? y : y - 1;
+  switch (preset) {
+    case "this-month":
+      return range(new Date(y, m, 1), new Date(y, m + 1, 0));
+    case "last-month":
+      return range(new Date(y, m - 1, 1), new Date(y, m, 0));
+    case "this-fy":
+      return range(new Date(fyStart, sm, 1), new Date(fyStart + 1, sm, 0));
+    case "last-fy":
+      return range(new Date(fyStart - 1, sm, 1), new Date(fyStart, sm, 0));
+    default:
+      return null;
+  }
+}
+
+export function invoiceSearchText(inv) {
+  const c = inv.client || {};
+  const items = (inv.items || []).map((it) => `${it.code || ""} ${it.name || ""}`).join(" ");
+  return `${inv.number || ""} ${c.name || ""} ${c.taxid || ""} ${c.address || ""} ${items} ${inv.notes || ""} ${inv.period || ""}`.toLowerCase();
+}
+
+// filter: {query, templateId, from, to, minAmount, maxAmount}; every word of the
+// query must appear somewhere (number, customer, GSTIN, address, items, notes).
+export function filterInvoices(invoices, filter = {}) {
+  const words = String(filter.query || "").toLowerCase().split(/\s+/).filter(Boolean);
+  const min = filter.minAmount === "" || filter.minAmount == null ? null : F.toNumber(filter.minAmount);
+  const max = filter.maxAmount === "" || filter.maxAmount == null ? null : F.toNumber(filter.maxAmount);
+  return (invoices || []).filter((inv) => {
+    if (filter.templateId && inv.templateId !== filter.templateId) return false;
+    if (filter.from && (inv.date || "") < filter.from) return false;
+    if (filter.to && (inv.date || "") > filter.to) return false;
+    if (min != null || max != null) {
+      const grand = computeTotals(cleanItems(inv.items)).grand;
+      if (min != null && grand < min) return false;
+      if (max != null && grand > max) return false;
+    }
+    if (words.length) {
+      const text = invoiceSearchText(inv);
+      if (!words.every((w) => text.includes(w))) return false;
+    }
+    return true;
+  });
+}
+
+// Totals per invoice, per month and per tax rate. Amounts use the same
+// arithmetic as the invoices themselves (qty × rate, tax per line).
+// currencyOf(inv) → the invoice's currency symbol (from its snapshot).
+export function summarizeInvoices(invoices, currencyOf = () => "₹") {
+  const out = { count: 0, subtotal: 0, tax: 0, grand: 0, currencies: [], months: [], rates: [], rows: [] };
+  const months = new Map();
+  const rates = new Map();
+  const currencies = new Set();
+  for (const inv of invoices || []) {
+    const items = cleanItems(inv.items);
+    const t = computeTotals(items);
+    const byRate = new Map();
+    for (const it of items) {
+      const amt = it.qty * it.rate;
+      const r = byRate.get(it.tax) || { taxable: 0, tax: 0 };
+      r.taxable += amt;
+      r.tax += amt * (it.tax / 100);
+      byRate.set(it.tax, r);
+    }
+    for (const r of byRate.values()) {
+      r.taxable = round2(r.taxable);
+      r.tax = round2(r.tax);
+    }
+    out.rows.push({ invoice: inv, totals: t, byRate });
+    out.count++;
+    out.subtotal += t.subtotal;
+    out.tax += t.tax;
+    out.grand += t.grand;
+    currencies.add(currencyOf(inv) ?? "₹");
+    const key = String(inv.date || "").slice(0, 7);
+    const mo = months.get(key) || { month: key, label: inv.date ? monthLabel(inv.date) : "No date", count: 0, subtotal: 0, tax: 0, grand: 0, byRate: new Map() };
+    mo.count++;
+    mo.subtotal += t.subtotal;
+    mo.tax += t.tax;
+    mo.grand += t.grand;
+    for (const [rate, r] of byRate) {
+      for (const target of [rates, mo.byRate]) {
+        const acc = target.get(rate) || { rate, taxable: 0, tax: 0 };
+        acc.taxable += r.taxable;
+        acc.tax += r.tax;
+        target.set(rate, acc);
+      }
+    }
+    months.set(key, mo);
+  }
+  const fix = (o) => {
+    for (const k of ["subtotal", "tax", "grand", "taxable"]) if (k in o) o[k] = round2(o[k]);
+    return o;
+  };
+  fix(out);
+  out.currencies = [...currencies];
+  out.rates = [...rates.values()].map(fix).sort((a, b) => a.rate - b.rate);
+  out.months = [...months.values()].sort((a, b) => a.month.localeCompare(b.month)).map((mo) => {
+    for (const r of mo.byRate.values()) fix(r);
+    return fix(mo);
+  });
+  return out;
+}
+
+const rateLabel = (rate) => `${rate}%`;
+
+// SECURITY: spreadsheet apps treat cells starting with = + - @ as formulas;
+// text cells that could be read that way get a leading apostrophe.
+function csvCell(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v.toFixed(2) : "";
+  let s = String(v ?? "");
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+export function toCSV(rows) {
+  return `${rows.map((r) => r.map(csvCell).join(",")).join("\r\n")}\r\n`;
+}
+
+// One row per invoice, with taxable value and tax split by rate.
+// ctx: {templateLabelOf(inv), dateFormat}
+export function invoicesCsv(summary, ctx = {}) {
+  const fmt = (iso) => (iso ? formatDate(iso, ctx.dateFormat || DEFAULT_SETTINGS.dateFormat) : "");
+  const rateCols = summary.rates.map((r) => r.rate);
+  const header = ["Date", "Invoice number", "Template", "Customer", "Customer GSTIN", ...rateCols.flatMap((r) => [`Taxable @${rateLabel(r)}`, `Tax @${rateLabel(r)}`]), "Taxable value", "Tax", "Total"];
+  const rows = summary.rows.map(({ invoice: inv, totals, byRate }) => [
+    fmt(inv.date),
+    inv.number || "",
+    ctx.templateLabelOf ? ctx.templateLabelOf(inv) : "",
+    (inv.client || {}).name || "",
+    (inv.client || {}).taxid || "",
+    ...rateCols.flatMap((r) => {
+      const x = byRate.get(r);
+      return [x ? x.taxable : 0, x ? x.tax : 0];
+    }),
+    totals.subtotal,
+    totals.tax,
+    totals.grand,
+  ]);
+  const total = ["Total", `${summary.count} invoices`, "", "", "", ...summary.rates.flatMap((r) => [r.taxable, r.tax]), summary.subtotal, summary.tax, summary.grand];
+  return toCSV([header, ...rows, total]);
+}
+
+// One row per month, with taxable value and tax split by rate.
+export function monthlyCsv(summary) {
+  const rateCols = summary.rates.map((r) => r.rate);
+  const header = ["Month", "Invoices", ...rateCols.flatMap((r) => [`Taxable @${rateLabel(r)}`, `Tax @${rateLabel(r)}`]), "Taxable value", "Tax", "Total"];
+  const rows = summary.months.map((mo) => [
+    mo.label,
+    String(mo.count),
+    ...rateCols.flatMap((r) => {
+      const x = mo.byRate.get(r);
+      return [x ? x.taxable : 0, x ? x.tax : 0];
+    }),
+    mo.subtotal,
+    mo.tax,
+    mo.grand,
+  ]);
+  const total = ["Total", String(summary.count), ...summary.rates.flatMap((r) => [r.taxable, r.tax]), summary.subtotal, summary.tax, summary.grand];
+  return toCSV([header, ...rows, total]);
+}
+
 // ---------------------------------------------------------------- numbering
 
 export function normalizeNumber(n) {

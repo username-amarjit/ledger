@@ -31,6 +31,8 @@ const ui = {
   lastInvoiceHtml: null,
   previewVisible: false,
   busy: new Set(),
+  history: null, // {filter, summary} of the invoices currently shown
+  reportOpen: false,
 };
 let itemKey = 0;
 
@@ -1380,7 +1382,33 @@ function populateHistoryFilter() {
   sel.innerHTML = `<option value="">All templates</option>${[...labels].map(([id, l]) => `<option value="${esc(id)}">${esc(l)}</option>`).join("")}`;
   if ([...labels.keys()].includes(prev)) sel.value = prev;
 }
-for (const id of ["historySearch", "historyTemplate", "historySort"]) $(id).addEventListener("input", () => renderHistory());
+for (const id of ["historySearch", "historyTemplate", "historySort", "historyPeriod", "historyFrom", "historyTo", "historyMin", "historyMax"]) {
+  $(id).addEventListener("input", () => renderHistory());
+}
+$("historyClear").addEventListener("click", () => {
+  for (const id of ["historySearch", "historyTemplate", "historyFrom", "historyTo", "historyMin", "historyMax"]) $(id).value = "";
+  $("historyPeriod").value = "all";
+  renderHistory();
+});
+
+const currencyOfInvoice = (inv) => (store.snapshotOf(inv) || {}).currency ?? "₹";
+const grandOf = (r) => (r.totals ? r.totals.grand : M.computeTotals(M.cleanItems(r.items)).grand);
+
+function historyFilter() {
+  const period = $("historyPeriod").value;
+  const custom = period === "custom";
+  $("historyFrom").classList.toggle("hidden", !custom);
+  $("historyTo").classList.toggle("hidden", !custom);
+  const range = custom ? { from: $("historyFrom").value, to: $("historyTo").value } : M.periodRange(period, M.todayISO(), store.settings().fiscalYearStartMonth) || {};
+  return {
+    query: $("historySearch").value,
+    templateId: $("historyTemplate").value,
+    from: range.from || "",
+    to: range.to || "",
+    minAmount: $("historyMin").value,
+    maxAmount: $("historyMax").value,
+  };
+}
 
 function invoiceRow(r, actions) {
   const snap = store.snapshotOf(r) || {};
@@ -1393,17 +1421,18 @@ function invoiceRow(r, actions) {
 }
 
 function renderHistory() {
-  const q = $("historySearch").value.trim().toLowerCase();
-  const tplFilter = $("historyTemplate").value;
+  const filter = historyFilter();
   const sort = $("historySort").value;
-  const matches = (r) => (!tplFilter || r.templateId === tplFilter) && (!q || `${r.number} ${r.client?.name || ""}`.toLowerCase().includes(q));
   const num = (s) => parseInt(String(s).replace(/\D+/g, ""), 10) || 0;
   const sorters = {
     date: (a, b) => (b.date || "").localeCompare(a.date || "") || num(b.number) - num(a.number),
     number: (a, b) => num(b.number) - num(a.number) || (b.date || "").localeCompare(a.date || ""),
+    amount: (a, b) => grandOf(b) - grandOf(a) || (b.date || "").localeCompare(a.date || ""),
     updated: (a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""),
   };
-  const active = store.invoices().filter(matches).sort(sorters[sort] || sorters.date);
+  const active = M.filterInvoices(store.invoices(), filter).sort(sorters[sort] || sorters.date);
+  ui.history = { filter, summary: M.summarizeInvoices(active, currencyOfInvoice) };
+  renderHistorySummary();
   $("historyList").innerHTML = active.length
     ? active.map((r) => invoiceRow(r, [["open", "Open"], ["dup", "Duplicate"], ["del", "Delete", true]])).join("")
     : `<div class="empty-state">${store.invoices().length ? "No invoices match." : "No invoices saved yet."}</div>`;
@@ -1411,6 +1440,69 @@ function renderHistory() {
   $("deletedCard").classList.toggle("hidden", !deleted.length);
   $("deletedList").innerHTML = deleted.map((r) => invoiceRow(r, [["restore", "Restore"], ["purge", "Delete forever", true]])).join("");
 }
+
+// Totals line, monthly/rate summary and CSV exports for the invoices shown.
+function renderHistorySummary() {
+  const s = ui.history.summary;
+  const box = $("historySummary");
+  const report = $("historyReport");
+  if (!s.count) {
+    box.innerHTML = "";
+    report.classList.add("hidden");
+    return;
+  }
+  const mixed = s.currencies.length > 1;
+  const cur = mixed ? "" : s.currencies[0];
+  const m = (v) => esc(money(v, cur));
+  box.innerHTML = `<div class="history-totals"><b>${s.count} invoice${s.count === 1 ? "" : "s"}</b> · Taxable ${m(s.subtotal)} · Tax ${m(s.tax)} · <b>Total ${m(s.grand)}</b>${
+    mixed ? ` <span class="badge">mixed currencies, filter by template</span>` : ""
+  }</div>
+    <div class="list-actions">
+      <button class="icon-btn" data-report="toggle" type="button" aria-expanded="${ui.reportOpen ? "true" : "false"}">${ui.reportOpen ? "Hide summary" : "Monthly summary"}</button>
+      <button class="icon-btn" data-report="csv-invoices" type="button">Invoices CSV</button>
+      <button class="icon-btn" data-report="csv-months" type="button">Monthly CSV</button>
+    </div>`;
+  report.classList.toggle("hidden", !ui.reportOpen);
+  if (!ui.reportOpen) return;
+  const row = (cells, cls = "") => `<tr${cls ? ` class="${cls}"` : ""}>${cells.map((c, i) => `<td${i ? ' class="num"' : ""}>${c}</td>`).join("")}</tr>`;
+  report.innerHTML = `<table class="report-table">
+      <thead><tr><th>Month</th><th class="num">Invoices</th><th class="num">Taxable</th><th class="num">Tax</th><th class="num">Total</th></tr></thead>
+      <tbody>${s.months.map((mo) => row([esc(mo.label), mo.count, m(mo.subtotal), m(mo.tax), m(mo.grand)])).join("")}
+      ${row(["Total", s.count, m(s.subtotal), m(s.tax), m(s.grand)], "total")}</tbody>
+    </table>
+    <table class="report-table">
+      <thead><tr><th>Tax rate</th><th class="num">Taxable</th><th class="num">Tax</th></tr></thead>
+      <tbody>${s.rates.map((r) => row([`${esc(String(r.rate))}%`, m(r.taxable), m(r.tax)])).join("")}</tbody>
+    </table>
+    <p class="section-hint">Tax is the tax entered on the items (not split into CGST/SGST/IGST). Deleted invoices aren't included.</p>`;
+}
+
+function downloadCsv(filename, csv) {
+  // The byte-order mark lets Excel open ₹ and non-English names correctly.
+  const url = URL.createObjectURL(new Blob(["\ufeff", csv], { type: "text/csv;charset=utf-8" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+$("historySummary").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-report]");
+  if (!btn || !ui.history) return;
+  const { filter, summary } = ui.history;
+  const span = filter.from || filter.to ? `${filter.from || "start"}_to_${filter.to || M.todayISO()}` : "all-dates";
+  if (btn.dataset.report === "toggle") {
+    ui.reportOpen = !ui.reportOpen;
+    renderHistorySummary();
+  } else if (btn.dataset.report === "csv-invoices") {
+    downloadCsv(`ledger-invoices_${span}.csv`, M.invoicesCsv(summary, { templateLabelOf, dateFormat: store.settings().dateFormat }));
+  } else if (btn.dataset.report === "csv-months") {
+    downloadCsv(`ledger-monthly_${span}.csv`, M.monthlyCsv(summary));
+  }
+});
 
 async function historyAction(act, id) {
   const rec = store.invoice(id);

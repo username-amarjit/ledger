@@ -18,13 +18,14 @@ Templates use Jinja-style (Nunjucks) designs, invoices are rendered on demand, a
 8. [How invoice templates work](#how-invoice-templates-work)
 9. [How custom fields work](#how-custom-fields-work)
 10. [Saving, commits and conflicts](#saving-commits-and-conflicts)
-11. [Backup and recovery using Git](#backup-and-recovery-using-git)
-12. [Local development and tests](#local-development-and-tests)
-13. [Deploying updates](#deploying-updates)
-14. [Security notes](#security-notes)
-15. [Free-tier limits](#free-tier-limits)
-16. [Troubleshooting](#troubleshooting)
-17. [Project structure](#project-structure)
+11. [Finding invoices and GST totals](#finding-invoices-and-gst-totals)
+12. [Backup and recovery using Git](#backup-and-recovery-using-git)
+13. [Local development and tests](#local-development-and-tests)
+14. [Deploying updates](#deploying-updates)
+15. [Security notes](#security-notes)
+16. [Free-tier limits](#free-tier-limits)
+17. [Troubleshooting](#troubleshooting)
+18. [Project structure](#project-structure)
 
 ---
 
@@ -294,6 +295,21 @@ The pill at the top shows the state: **Loading… · Up to date · Saving… · 
 
 **Invoice numbers** continue from the highest number already used with the template's prefix, keeping zero-padding (e.g. `INV-009 → INV-010`, `338 → 339`). The prefix defines the numbering series: templates with the same prefix share it, so two PREMNATH designs without a prefix continue the same bill book. A number can be used only once per financial year, whichever template used it (including invoices in *Recently deleted*); give different businesses different prefixes. *Delete forever* frees the number.
 
+## Finding invoices and GST totals
+
+The **History** tab lists saved invoices. Narrow it down with:
+
+- **Search:** every word must appear in the invoice number, customer name, customer GSTIN, address, item codes or descriptions, notes or billing period (e.g. `narendra pot`).
+- **Template**, **period** (this/last month, this/last financial year, or custom dates) and **min/max amount** (the total including tax; both inclusive). **Clear** resets them.
+- **Sort** by date, number, amount or when it was last saved.
+
+Above the list, a line shows the **count, taxable value, tax and total** of the invoices shown. **Monthly summary** opens a month-by-month table and a split by tax rate. Two downloads cover the same invoices:
+
+- **Invoices CSV:** one row per invoice (date, number, template, customer, customer GSTIN, taxable value and tax for each rate, totals) plus a total row.
+- **Monthly CSV:** one row per month with the same rate columns, plus a total row.
+
+Both open in Excel or Google Sheets (UTF-8, so ₹ and names display correctly). Figures use the same arithmetic as the invoices. Tax is the rate entered on each item and isn't split into CGST/SGST/IGST. Deleted invoices aren't counted. If templates use different currencies, filter by template before adding them up. To keep quotations out of sales totals, pick the bill templates in the template filter.
+
 ## Backup and recovery using Git
 
 The `ledger-data` repository **is** the backup: every save is a commit, and nothing is ever lost from Git history.
@@ -329,7 +345,7 @@ This runs the real Worker code in Node against a built-in mock of the GitHub API
 npm test          # or: node --test "tests/*.test.mjs"
 ```
 
-They cover the Worker (sign-in, sessions, CORS, path allow-list, stale-write rejection, GitHub error mapping), the data model (filters, numbering, snapshots, conflicts, commit messages), the template engine as it runs in the browser (PREMNATH, escaping, sandbox), two-user concurrency end-to-end through the real Worker code, and the migration tool.
+They cover the Worker (sign-in, sessions, CORS, path allow-list, stale-write rejection, GitHub error mapping, public/misplaced data repository), the data model (filters, numbering, snapshots, conflicts, commit messages), History search and the GST/CSV reports, the template engine as it runs in the browser (PREMNATH, escaping, sandbox), two-user concurrency end-to-end through the real Worker code, the password tool and the migration tool.
 
 **Against a real GitHub repository**, use Wrangler's local mode with a throwaway private repo: put `GITHUB_TOKEN=…` and `USERS=…` in `worker/.dev.vars` (git-ignored), set `ALLOWED_ORIGINS` to include your local site, run `npx wrangler dev` in `worker/`, and serve the app with `LEDGER_API_URL` pointing at it.
 
@@ -339,6 +355,7 @@ They cover the Worker (sign-in, sessions, CORS, path allow-list, stale-write rej
 - **Worker changes:** `cd worker && npx wrangler deploy`.
 - **Secrets:** `npx wrangler secret put <NAME>` takes effect immediately.
 - **Library updates:** `vendor/` holds pinned copies of Nunjucks 3.2.4, html2canvas 1.4.1 and jsPDF 4.2.1 (licenses alongside). To update one, download the package tarball from the npm registry, check its `sha512` integrity, and replace the file.
+- **Workflow actions:** Dependabot (`.github/dependabot.yml`) checks monthly and opens one pull request when the GitHub Actions used by the deploy workflow have new versions. Merge it on GitHub; the deploy workflow then runs the tests and publishes, and if anything fails the live site stays as it was.
 
 ## Security notes
 
@@ -405,4 +422,5 @@ tools/migrate-from-v2.mjs   one-time import from the old app
 tools/build-config.mjs      writes the Worker URL at deploy time
 tests/                automated tests (node --test)
 .github/workflows/pages.yml  GitHub Pages deployment
+.github/dependabot.yml       monthly update check for the workflow's actions
 ```
