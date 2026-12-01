@@ -137,8 +137,8 @@ http
   .listen(API_PORT, () => console.log(`Ledger API (real Worker code, mock GitHub) → ${API}`));
 
 // ---------------------------------------------------------------- static site
-const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".json": "application/json" };
-const ALLOWED = /^\/(index\.html|styles\.css|invoice\.css|config\.js|js\/[\w.-]+\.js|vendor\/[\w.-]+\.(js|txt))$/;
+const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".txt": "text/plain; charset=utf-8", ".json": "application/json", ".woff2": "font/woff2" };
+const ALLOWED = /^\/(index\.html|styles\.css|invoice\.css|fonts\.css|config\.js|js\/[\w.-]+\.js|vendor\/[\w.-]+\.(js|txt)|fonts\/[\w.-]+\.(woff2|txt))$/;
 
 http
   .createServer((req, res) => {

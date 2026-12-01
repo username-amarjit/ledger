@@ -2512,7 +2512,7 @@ async function openSendDialog(rec) {
   const pdfReady = (async () => {
     const res = await invoiceHtmlFor(rec);
     if (!res.ok) throw new Error(`Template error — ${res.error}`);
-    pdf = await makePdf(res.html);
+    pdf = await makePdf(res.html, `Invoice ${rec.number}`);
     return pdf;
   })();
   const shareFile = () => new File([pdf], `${fileName}.pdf`, { type: "application/pdf" });

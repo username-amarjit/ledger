@@ -382,6 +382,10 @@ Example:
 
 **Styling.** Designs can use inline styles, `<style>` blocks, and the original `.pv-*` classes (defined in `invoice.css`). Images (e.g. a logo) should be embedded as `data:` URLs. The invoice page is rendered at a fixed width (the same width as the original desktop preview), so the preview, the PDF and every device look the same; printing reflows to the paper width.
 
+**Fonts.** These fonts are part of Ledger itself (`fonts/`, loaded from the site, never from the internet), so they look the same on every device: **Arial** (the device's own Arial on Windows, Mac and iPhone; Arimo, which has exactly the same letter widths, on Android), **Inter**, **Fraunces** and **Dancing Script** (for signatures, e.g. `font-family:'Dancing Script',cursive`). Any other font in a design is used only if the device making the PDF happens to have it installed, so a PDF made on another device may look different.
+
+**PDFs.** *Download PDF* and *Send* make an A4 PDF holding one sharp picture of the invoice (about 290 dpi, typically 300 KB). Because it's a picture, it looks identical in every PDF viewer, on any phone or computer, with or without internet, and it can't be edited casually. It contains nothing else: no fonts, links, scripts or forms, just the title "Invoice 339". Lines are drawn at the width the design gives them, however the screen of the device making it is scaled, so a PDF made on a phone and one made on a laptop match. Text in it can't be selected or searched; use **Print → Save as PDF** when you need that.
+
 **Safety.** Scripts and event handlers in a design never run, values are escaped automatically, and a design that takes longer than 3 seconds to render (e.g. an endless loop) is stopped. Don't use `| safe` on customer-entered values.
 
 **History stays fixed.** Saving an invoice freezes the template's current details and design into it. When you reopen an old invoice after changing its template, the editor says *"The template has changed since"* and offers **Update to current template** — nothing changes unless you click it and save.
@@ -466,7 +470,7 @@ This runs the real Worker code in Node against a built-in mock of the GitHub API
 npm test          # or: node --test "tests/*.test.mjs"
 ```
 
-They cover the Worker (sign-in, sessions, CORS, path allow-list, stale-write rejection, GitHub error mapping, public/misplaced data repository), roles and sharing (who sees and may change what, bill books and numbering, invites, disabling and removing people), 2-step sign-in (Authenticator codes against the RFC 6238 test vectors, recovery codes, passkey registration and sign-in with real signatures, tampered responses), sending (the email message format, SMTP over TLS against a fake mail server, wrong app passwords, refused recipients, daily limits, app passwords never leaving the Worker), the data model (filters, numbering, snapshots, conflicts, commit messages), History search and the GST/CSV reports, the template engine as it runs in the browser (PREMNATH, escaping, sandbox), two-person concurrency end-to-end through the real Worker code, the password tool and the migration tool.
+They cover the Worker (sign-in, sessions, CORS, path allow-list, stale-write rejection, GitHub error mapping, public/misplaced data repository), roles and sharing (who sees and may change what, bill books and numbering, invites, disabling and removing people), 2-step sign-in (Authenticator codes against the RFC 6238 test vectors, recovery codes, passkey registration and sign-in with real signatures, tampered responses), sending (the email message format, SMTP over TLS against a fake mail server, wrong app passwords, refused recipients, daily limits, app passwords never leaving the Worker), the PDF file (structure, exact cross-references, lossless picture, nothing active inside), fonts served only by the site, the design's true line widths, the data model (filters, numbering, snapshots, conflicts, commit messages), History search and the GST/CSV reports, the template engine as it runs in the browser (PREMNATH, escaping, sandbox), two-person concurrency end-to-end through the real Worker code, the password tool and the migration tool.
 
 **Against a real GitHub repository**, use Wrangler's local mode with a throwaway private repo: put `GITHUB_TOKEN=…`, `USERS=…` and `DATA_KEY=…` in `worker/.dev.vars` (git-ignored), set `ALLOWED_ORIGINS` to include your local site, run `npx wrangler dev` in `worker/`, and serve the app with `LEDGER_API_URL` pointing at it.
 
@@ -476,7 +480,7 @@ They cover the Worker (sign-in, sessions, CORS, path allow-list, stale-write rej
 - **Worker changes:** `cd worker && npx wrangler deploy`.
 - **Both:** when an update changes how the app and Worker talk to each other, deploy the Worker first, then push the app. An app newer than its Worker says *"The Ledger server (Cloudflare Worker) is older than this app"* and doesn't save anything until the Worker is deployed.
 - **Secrets:** `npx wrangler secret put <NAME>` takes effect immediately.
-- **Library updates:** `vendor/` holds pinned copies of Nunjucks 3.2.4, html2canvas 1.4.1, jsPDF 4.2.1 and qrcode-generator 2.0.4 (licenses alongside). To update one, download the package tarball from the npm registry, check its `sha512` integrity, and replace the file.
+- **Library updates:** `vendor/` holds pinned copies of Nunjucks 3.2.4, html2canvas 1.4.1 and qrcode-generator 2.0.4 (licenses alongside). To update one, download the package tarball from the npm registry, check its `sha512` integrity, and replace the file. `fonts/` holds the woff2 files from the `@fontsource-variable` packages `arimo`, `inter`, `fraunces` and `dancing-script` 5.3.0; each licence file records the package version and integrity.
 - **Workflow actions:** Dependabot (`.github/dependabot.yml`) checks monthly and opens one pull request when the GitHub Actions used by the deploy workflow have new versions. Merge it on GitHub; the deploy workflow then runs the tests and publishes, and if anything fails the live site stays as it was.
 
 ## Security notes
@@ -489,7 +493,8 @@ They cover the Worker (sign-in, sessions, CORS, path allow-list, stale-write rej
 - Sessions, invite links and sign-in challenges are random 256-bit tokens; only their SHA-256 is stored server-side. Invite links work once and expire after 7 days. Logging out revokes the session on the server; changing a password, disabling or removing someone, or resetting their 2-step sign-in revokes all of their sessions.
 - **Sending:** Gmail app passwords are encrypted with `DATA_KEY` in KV, are never written to Git and never sent to any browser, not even an admin's. Mail goes to Gmail over TLS (port 465). Email headers are built so that subjects and names can't add recipients, there are at most 10 recipients per email and a daily limit per person, and the attachment must be a real PDF. Use a Gmail account just for invoices, because an app password also gives access to that mailbox.
 - The API only answers the site in `ALLOWED_ORIGINS`, only reads/writes Ledger's data files, rejects invalid JSON, and sets the commit author itself.
-- The app's Content-Security-Policy allows scripts only from the site itself (no inline scripts, no `eval`); libraries are vendored, not loaded from CDNs. Templates render in an isolated Web Worker and display in a script-less sandbox; email and WhatsApp texts are rendered the same way and only ever shown and sent as plain text. The app refuses to run inside another site's frame.
+- The app's Content-Security-Policy allows scripts, styles and fonts only from the site itself (no inline scripts, no `eval`, nothing from CDNs or Google Fonts), so using Ledger sends nothing to any third party. Templates render in an isolated Web Worker and display in a script-less sandbox; email and WhatsApp texts are rendered the same way and only ever shown and sent as plain text. The app refuses to run inside another site's frame.
+- PDFs are a single picture plus a title: nothing in them can run, link anywhere or be filled in.
 - Why tokens instead of cookies: `github.io` and `workers.dev` are different sites and Safari blocks cross-site cookies. If you later serve both from your own domain, cookie sessions become possible.
 - Don't paste untrusted templates from the internet; a design can still display (and its author could have embedded) anything.
 
@@ -535,6 +540,7 @@ Cost: **₹0**.
 | "You've sent 100 emails today" | The daily limit per person; try tomorrow, or raise `EMAIL_DAILY_LIMIT` in `wrangler.toml` and redeploy. |
 | No *Share PDF…* button on WhatsApp | This browser can't share files (most desktop browsers). Use **Open chat**, attach the downloaded PDF, then *Mark as sent*. |
 | Download PDF fails | Use **Print → Save as PDF** (also gives selectable text). |
+| Signature or text in a different font in the PDF | The design uses a font that isn't part of Ledger; use Arial, Inter, Fraunces or Dancing Script (see [How invoice templates work](#how-invoice-templates-work)). |
 | Item rows don't line up when a description wraps | The design loops inside each column; change it to one table row per item (see [How invoice templates work](#how-invoice-templates-work)). The migration tool does this automatically for the old PREMNATH designs. |
 
 ## Project structure
@@ -543,16 +549,17 @@ Cost: **₹0**.
 index.html            app shell + Content-Security-Policy
 styles.css            app styles (the original Ledger look)
 invoice.css           invoice document styles, used inside the preview/print/PDF frame
+fonts.css, fonts/     the fonts used by the app and invoices (served by the site) + licenses
 config.js             Worker URL (filled in by the deploy workflow)
 js/app.js             user interface
 js/store.js           data-access layer: all API calls, caching and conflict handling
 js/model.js           data model shared with the Worker: schemas, permissions, snapshots, numbering,
                       operations, commit messages, sending defaults
-js/render.js          rendering, sandboxed preview, print, PDF
+js/render.js          rendering, sandboxed preview, print, PDF (picture + PDF file writer)
 js/render-worker.js   Nunjucks, isolated in a Web Worker
 js/filters.js         template filters (money, date, nl2br, rupees, paise)
 js/layouts.js         built-in designs: Default, PREMNATH, Classic
-vendor/               nunjucks, html2canvas, jsPDF, qrcode-generator (pinned) + licenses
+vendor/               nunjucks, html2canvas, qrcode-generator (pinned) + licenses
 worker/worker.js      Cloudflare Worker entry: routes, CORS, who may call what
 worker/auth.js        people, passwords, sessions, invites
 worker/mfa.js         passkeys (WebAuthn), Authenticator codes (TOTP), recovery codes

@@ -47,10 +47,11 @@ jobs:
             echo "::error::Repository variable LEDGER_API_URL is not set (Settings → Secrets and variables → Actions → Variables)."
             exit 1
           fi
-          mkdir -p _site/js _site/vendor
-          cp index.html styles.css invoice.css config.js _site/
+          mkdir -p _site/js _site/vendor _site/fonts
+          cp index.html styles.css invoice.css fonts.css config.js _site/
           cp js/*.js _site/js/
           cp vendor/*.js vendor/*.txt _site/vendor/
+          cp fonts/*.woff2 fonts/*.txt _site/fonts/
           node tools/build-config.mjs _site "$LEDGER_API_URL"
           touch _site/.nojekyll
 
