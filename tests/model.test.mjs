@@ -163,6 +163,26 @@ test("PREMNATH: a long description stays on its own row; blank space shrinks as 
   assert.ok(out.html.includes("height:0px;"), "no blank space once the items fill the area");
 });
 
+test("PREMNATH: Rs./P. widths come from the colgroup; big totals shrink so they stay inside the Rs. column", async () => {
+  const render = loadRenderWorker();
+  const snap = (await M.makeSnapshot(premnathTemplate(), M.DEFAULT_SETTINGS)).content;
+  const totalCells = (rate) => {
+    const out = render(snap.layout, M.buildRenderContext(invoice({ items: [{ code: "", name: "X", qty: 1, rate, tax: 0 }] }), snap), M.renderOptions(snap));
+    assert.ok(out.ok, out.error);
+    const row = tableRows(out.html).at(-1);
+    return { cells: row.cells, sizes: [...row.html.matchAll(/font-size:(\d+)px;white-space:nowrap;/g)].map((m) => Number(m[1])), html: out.html };
+  };
+  const small = totalCells(18000);
+  // With table-layout:fixed only the first row sets widths, so they must be in the colgroup.
+  assert.match(small.html, /<colgroup><col style="width:38px;"><col style="width:60px;"><col><col style="width:52px;"><col style="width:60px;"><col style="width:72px;"><col style="width:30px;"><\/colgroup>/);
+  assert.deepEqual(small.cells, ["TOTAL", "18,000", "00"]);
+  assert.deepEqual(small.sizes, [16, 16]);
+  assert.deepEqual(totalCells(999999.99).sizes, [16, 16]);
+  assert.deepEqual(totalCells(2500000).cells, ["TOTAL", "25,00,000", "00"]);
+  assert.deepEqual(totalCells(2500000).sizes, [14, 14]);
+  assert.deepEqual(totalCells(12500000).sizes, [12, 12]);
+});
+
 test("default and classic layouts render; variables available", async () => {
   const render = loadRenderWorker();
   for (const layout of [DEFAULT_LAYOUT, CLASSIC_LAYOUT]) {

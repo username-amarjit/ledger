@@ -76,14 +76,19 @@ export const DEFAULT_LAYOUT = `<div class="pv-head">
 // description that wraps onto a second line keeps its code, quantity, rate and
 // amount level with it. The blank row below the items keeps the body at least
 // 300px tall, like a printed bill book; Rs. and P. are separate columns so
-// their dividing line runs the full height.
+// their dividing line runs the full height. Column widths are set only in the
+// <colgroup>: with table-layout:fixed, widths on cells below the first header
+// row are ignored. The Rs. column fits a 16px bold total up to ₹9,99,999; larger
+// totals are drawn smaller so they never run over the Rs./P. line.
 export function premnathItemsTable({ code = true } = {}) {
   const line = "1.5px solid #000";
   const th = (label, align) =>
     `          <th rowspan="2" style="border-right:${line};border-bottom:${line};padding:3px 5px;font-size:12.5px;text-align:${align};font-weight:700;">${label}</th>`;
-  const td = (value, align, last = false, extra = "") =>
-    `          <td style="${last ? "" : `border-right:${line};`}padding:0 5px;font-size:12.5px;line-height:1.7;text-align:${align};vertical-align:top;${extra}">${value}</td>`;
-  const widths = [38, ...(code ? [60] : []), null, 52, 60, 62, 36];
+  const td = (value, align, last = false, extra = "", pad = "0 5px") =>
+    `          <td style="${last ? "" : `border-right:${line};`}padding:${pad};font-size:12.5px;line-height:1.7;text-align:${align};vertical-align:top;${extra}">${value}</td>`;
+  const nowrap = "white-space:nowrap;";
+  const totalSize = "font-size:{{ 16 if totals.grand < 1000000 else (14 if totals.grand < 10000000 else 12) }}px;";
+  const widths = [38, ...(code ? [60] : []), null, 52, 60, 72, 30];
   const blank = widths.map((_, i) => {
     const border = i < widths.length - 1 ? `border-right:${line};` : "";
     const height = i === 0 ? "height:{{ filler if filler > 0 else 0 }}px;" : "";
@@ -112,10 +117,10 @@ export function premnathItemsTable({ code = true } = {}) {
     td("{{ loop.index }}", "center"),
     ...(code ? [td("{{ item.code }}", "center", false, "overflow-wrap:anywhere;")] : []),
     td("{{ item.name }}", "left", false, "overflow-wrap:anywhere;"),
-    td("{{ item.qty }}", "center"),
-    td("{{ item.rate | rupees }}", "center"),
-    td("{{ (item.qty * item.rate) | rupees }}", "right"),
-    td("{{ (item.qty * item.rate) | paise }}", "right", true),
+    td("{{ item.qty }}", "center", false, nowrap, "0 3px"),
+    td("{{ item.rate | rupees }}", "center", false, nowrap, "0 3px"),
+    td("{{ (item.qty * item.rate) | rupees }}", "right", false, nowrap),
+    td("{{ (item.qty * item.rate) | paise }}", "right", true, nowrap),
     `        </tr>`,
     `        {% endfor %}`,
     `        {% set filler = 300 - 21.25 * (items | length) %}`,
@@ -124,8 +129,8 @@ export function premnathItemsTable({ code = true } = {}) {
     `        </tr>`,
     `        <tr>`,
     `          <td colspan="${code ? 5 : 4}" style="border-top:${line};text-align:right;font-weight:700;font-size:13px;padding:4px 8px;">TOTAL</td>`,
-    `          <td style="border-top:${line};border-right:${line};text-align:right;font-weight:700;padding:4px 5px;">{{ totals.grand | rupees }}</td>`,
-    `          <td style="border-top:${line};text-align:right;font-weight:700;padding:4px 5px;">{{ totals.grand | paise }}</td>`,
+    `          <td style="border-top:${line};border-right:${line};text-align:right;font-weight:700;padding:4px 3px;${totalSize}${nowrap}">{{ totals.grand | rupees }}</td>`,
+    `          <td style="border-top:${line};text-align:right;font-weight:700;padding:4px 4px;${totalSize}${nowrap}">{{ totals.grand | paise }}</td>`,
     `        </tr>`,
     `      </tbody>`,
     `    </table>`,
